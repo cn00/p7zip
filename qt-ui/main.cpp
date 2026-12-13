@@ -2,11 +2,17 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QBuffer>
 #include <QCloseEvent>
+#include <QDialog>
 #include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHeaderView>
+#include <QImageReader>
+#include <QKeyEvent>
+#include <QLabel>
 #include <QMainWindow>
 #include <QMap>
 #include <QMenu>
@@ -15,11 +21,16 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QSettings>
+#include <QSharedPointer>
+#include <QShortcut>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QStyle>
 #include <QTableWidget>
+#include <QTemporaryDir>
+#include <QTextCodec>
+#include <QTextEdit>
 #include <QToolBar>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -31,12 +42,15 @@ public:
 
 protected:
   void closeEvent(QCloseEvent *event) override;
+  bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
-  enum Operation { None, Listing, Creating, Extracting };
+  enum Operation { None, Listing, Creating, Extracting, Previewing };
   void openArchive();
   void createArchive(bool folder);
   void extractArchive();
+  void previewSelected();
+  virtual void showPreview();
   void chooseEngine();
   void start(Operation operation, const QStringList &arguments, const QString &workingDirectory = QString());
   void finish(int exitCode, QProcess::ExitStatus exitStatus);
@@ -59,12 +73,20 @@ private:
   QString archivePath;
   QString pendingArchive;
   QString pendingOutput;
+  QString previewPath;
+  QSharedPointer<QTemporaryDir> previewDirectory;
+  QFile previewFile;
   QByteArray output;
   QByteArray errors;
   QList<ArchiveEntry> archiveEntries;
   QMap<QString, QTreeWidgetItem *> folders;
   bool cancelled = false;
+  bool previewWriteFailed = false;
 };
+
+#ifndef Q_OS_MAC
+static const int kPreviewLimit = 10 * 1024 * 1024;
+#endif
 
 MainWindow::MainWindow()
 {
@@ -103,6 +125,7 @@ MainWindow::MainWindow()
   table->setSelectionBehavior(QAbstractItemView::SelectRows);
   table->setEditTriggers(QAbstractItemView::NoEditTriggers);
   table->setAlternatingRowColors(true);
+  table->installEventFilter(this);
   splitter->addWidget(tree);
   splitter->addWidget(table);
   splitter->setStretchFactor(1, 1);
@@ -130,7 +153,19 @@ MainWindow::MainWindow()
     if (item && item->data(Qt::UserRole).isValid() && folders.contains(item->data(Qt::UserRole).toString()))
       tree->setCurrentItem(folders.value(item->data(Qt::UserRole).toString()));
   });
-  connect(&process, &QProcess::readyReadStandardOutput, this, [this] { output += process.readAllStandardOutput(); });
+  connect(&process, &QProcess::readyReadStandardOutput, this, [this] {
+    const QByteArray data = process.readAllStandardOutput();
+    if (operation == Previewing)
+    {
+      if (previewFile.write(data) != data.size())
+      {
+        previewWriteFailed = true;
+        process.kill();
+      }
+    }
+    else
+      output += data;
+  });
   connect(&process, &QProcess::readyReadStandardError, this, [this] { errors += process.readAllStandardError(); });
   connect(&process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
       this, [this](int code, QProcess::ExitStatus status) { finish(code, status); });
@@ -250,6 +285,132 @@ void MainWindow::extractArchive()
       << (QStringLiteral("-o") + directory) << QStringLiteral("--") << archivePath);
 }
 
+void MainWindow::previewSelected()
+{
+  if (operation != None || archivePath.isEmpty())
+    return;
+  const QModelIndexList rows = table->selectionModel()->selectedRows();
+  if (rows.size() != 1)
+    return;
+  QTableWidgetItem *item = table->item(rows.first().row(), 0);
+  if (!item || !item->data(Qt::UserRole + 1).isValid())
+    return;
+  previewPath = item->data(Qt::UserRole + 1).toString();
+  previewDirectory.reset(new QTemporaryDir);
+  if (!previewDirectory->isValid())
+  {
+    QMessageBox::warning(this, tr("Preview unavailable"), tr("Could not create a temporary folder."));
+    return;
+  }
+  previewFile.setFileName(previewDirectory->filePath(QFileInfo(previewPath).fileName()));
+  if (!previewFile.open(QIODevice::WriteOnly))
+  {
+    QMessageBox::warning(this, tr("Preview unavailable"), previewFile.errorString());
+    previewDirectory.clear();
+    return;
+  }
+  start(Previewing, QStringList() << QStringLiteral("x") << QStringLiteral("-bd")
+      << QStringLiteral("-so") << QStringLiteral("-spd") << QStringLiteral("-sccUTF-8")
+      << QStringLiteral("--") << archivePath << previewPath);
+  if (operation != Previewing)
+  {
+    previewFile.close();
+    previewDirectory.clear();
+  }
+}
+
+void MainWindow::showPreview()
+{
+#ifdef Q_OS_MAC
+  QProcess *viewer = new QProcess(this);
+  const QSharedPointer<QTemporaryDir> directory = previewDirectory;
+  connect(viewer, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+      [viewer, directory](int, QProcess::ExitStatus) { viewer->deleteLater(); });
+  connect(viewer, &QProcess::errorOccurred, this, [this, viewer, directory](QProcess::ProcessError error) {
+    if (error == QProcess::FailedToStart)
+    {
+      QMessageBox::warning(this, tr("Preview unavailable"), viewer->errorString());
+      viewer->deleteLater();
+    }
+  });
+  viewer->setStandardOutputFile(QProcess::nullDevice());
+  viewer->setStandardErrorFile(QProcess::nullDevice());
+  viewer->start(QStringLiteral("/usr/bin/qlmanage"), QStringList() << QStringLiteral("-p") << previewFile.fileName());
+#else
+  if (!previewFile.open(QIODevice::ReadOnly))
+  {
+    QMessageBox::warning(this, tr("Preview unavailable"), previewFile.errorString());
+    return;
+  }
+  if (previewFile.size() > kPreviewLimit)
+  {
+    previewFile.close();
+    QMessageBox::information(this, tr("Preview unavailable"), tr("Files larger than 10 MiB cannot be previewed."));
+    return;
+  }
+  output = previewFile.readAll();
+  previewFile.close();
+  QDialog *dialog = new QDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(QFileInfo(previewPath).fileName());
+  dialog->resize(760, 560);
+  QVBoxLayout *layout = new QVBoxLayout(dialog);
+  QBuffer buffer(&output);
+  buffer.open(QIODevice::ReadOnly);
+  QImageReader reader(&buffer);
+  if (reader.canRead())
+  {
+    const QSize size = reader.size();
+    if (size.isValid() && static_cast<qint64>(size.width()) * size.height() > 40000000)
+    {
+      layout->addWidget(new QLabel(tr("Image is too large to preview."), dialog));
+    }
+    else
+    {
+      const QImage image = reader.read();
+      QLabel *imageLabel = new QLabel(dialog);
+      imageLabel->setAlignment(Qt::AlignCenter);
+      if (image.isNull())
+        imageLabel->setText(tr("Unable to preview this image."));
+      else
+        imageLabel->setPixmap(QPixmap::fromImage(image).scaled(720, 520, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+      layout->addWidget(imageLabel);
+    }
+  }
+  else
+  {
+    QTextCodec::ConverterState state;
+    const QString text = QTextCodec::codecForName("UTF-8")->toUnicode(output.constData(), output.size(), &state);
+    if (output.contains('\0') || state.invalidChars != 0)
+      layout->addWidget(new QLabel(tr("Preview is not available for this file type."), dialog));
+    else
+    {
+      QTextEdit *textView = new QTextEdit(dialog);
+      textView->setReadOnly(true);
+      textView->setPlainText(text);
+      layout->addWidget(textView);
+    }
+  }
+  QShortcut *closeShortcut = new QShortcut(QKeySequence(Qt::Key_Space), dialog);
+  connect(closeShortcut, &QShortcut::activated, dialog, &QDialog::reject);
+  dialog->open();
+#endif
+}
+
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+  if (watched == table && event->type() == QEvent::KeyPress)
+  {
+    QKeyEvent *key = static_cast<QKeyEvent *>(event);
+    if (key->key() == Qt::Key_Space && key->modifiers() == Qt::NoModifier)
+    {
+      previewSelected();
+      return true;
+    }
+  }
+  return QMainWindow::eventFilter(watched, event);
+}
+
 void MainWindow::start(Operation nextOperation, const QStringList &arguments, const QString &workingDirectory)
 {
   QString engine = enginePath();
@@ -265,9 +426,11 @@ void MainWindow::start(Operation nextOperation, const QStringList &arguments, co
   output.clear();
   errors.clear();
   cancelled = false;
+    previewWriteFailed = false;
   setBusy(true);
   statusBar()->showMessage(nextOperation == Listing ? tr("Opening archive...") :
-      nextOperation == Creating ? tr("Creating archive...") : tr("Extracting archive..."));
+      nextOperation == Creating ? tr("Creating archive...") :
+      nextOperation == Previewing ? tr("Loading preview...") : tr("Extracting archive..."));
   process.setWorkingDirectory(workingDirectory);
   process.start(engine, arguments);
   process.closeWriteChannel();
@@ -275,18 +438,37 @@ void MainWindow::start(Operation nextOperation, const QStringList &arguments, co
 
 void MainWindow::finish(int exitCode, QProcess::ExitStatus exitStatus)
 {
-  output += process.readAllStandardOutput();
+  const QByteArray remaining = process.readAllStandardOutput();
+  if (operation == Previewing)
+  {
+    if (previewFile.write(remaining) != remaining.size())
+      previewWriteFailed = true;
+    previewFile.close();
+  }
+  else
+    output += remaining;
   errors += process.readAllStandardError();
   const Operation completed = operation;
   operation = None;
   setBusy(false);
+  if (completed == Previewing && previewWriteFailed)
+  {
+    QMessageBox::warning(this, tr("Preview unavailable"), tr("Could not write the temporary preview file."));
+    previewDirectory.clear();
+    statusBar()->showMessage(tr("Preview failed"));
+    return;
+  }
   if (cancelled)
   {
+    if (completed == Previewing)
+      previewDirectory.clear();
     statusBar()->showMessage(tr("Cancelled. Partial output may remain."));
     return;
   }
   if (exitStatus != QProcess::NormalExit || exitCode != 0)
   {
+    if (completed == Previewing)
+      previewDirectory.clear();
     const QString detail = QString::fromUtf8(errors + '\n' + output).trimmed();
     QMessageBox::warning(this, tr("Operation failed"), detail.isEmpty() ? tr("7zz exited with code %1.").arg(exitCode) : detail.right(6000));
     statusBar()->showMessage(tr("Operation failed"));
@@ -307,6 +489,12 @@ void MainWindow::finish(int exitCode, QProcess::ExitStatus exitStatus)
   }
   else if (completed == Extracting)
     statusBar()->showMessage(tr("Extracted to %1. Existing files were skipped.").arg(pendingOutput));
+  else if (completed == Previewing)
+  {
+    statusBar()->showMessage(tr("Ready"));
+    showPreview();
+    previewDirectory.clear();
+  }
 }
 
 void MainWindow::setBusy(bool busy)
@@ -385,6 +573,7 @@ void MainWindow::showFolder(QTreeWidgetItem *item)
     const int row = table->rowCount();
     table->insertRow(row);
     QTableWidgetItem *name = new QTableWidgetItem(style()->standardIcon(QStyle::SP_FileIcon), entry.path.mid(separator + 1));
+    name->setData(Qt::UserRole + 1, entry.path);
     table->setItem(row, 0, name);
     QTableWidgetItem *size = new QTableWidgetItem(entry.size.isEmpty() ? QStringLiteral("--") : entry.size);
     size->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);

@@ -24,6 +24,10 @@ explicitly. Available formats depend on the selected engine and its codecs.
 ## Usage and limitations
 
 - Open an archive and select folders in the tree to browse its contents.
+- Select a file and press Space to preview it. On macOS, the file opens in
+  Quick Look; on Linux, text and images up to 10 MiB use the built-in preview.
+- Previewed files are extracted to temporary storage. On macOS, they remain
+  there until the Quick Look process exits.
 - Create archives from files in one folder or from an entire folder.
 - Extraction preserves paths and skips existing files. Cancelling an operation
   may leave a partially written archive or extracted files.

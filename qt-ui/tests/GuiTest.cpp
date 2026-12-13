@@ -10,6 +10,26 @@
 #undef main
 #undef private
 
+class PreviewTestWindow : public MainWindow
+{
+public:
+  QByteArray previewContent;
+  QString previewName;
+  QString previewFilePath;
+  int previewCount = 0;
+
+private:
+  void showPreview() override
+  {
+    QFile file(previewFile.fileName());
+    if (file.open(QIODevice::ReadOnly))
+      previewContent = file.readAll();
+    previewFilePath = file.fileName();
+    previewName = QFileInfo(file.fileName()).fileName();
+    ++previewCount;
+  }
+};
+
 class GuiTest : public QObject
 {
   Q_OBJECT
@@ -39,7 +59,7 @@ void GuiTest::archiveWorkflow()
   QCoreApplication::setOrganizationName(QStringLiteral("p7zip-test"));
   QCoreApplication::setApplicationName(QStringLiteral("p7zip-gui-test"));
   QSettings().setValue(QStringLiteral("engine"), engine);
-  MainWindow window;
+  PreviewTestWindow window;
   QCOMPARE(window.centralWidget()->layout()->count(), 1);
   const QString archive = base.filePath(QStringLiteral("archive.7z"));
   window.pendingArchive = archive;
@@ -52,6 +72,20 @@ void GuiTest::archiveWorkflow()
   window.tree->setCurrentItem(window.folders.value(QStringLiteral("input/nested")));
   QCOMPARE(window.table->rowCount(), 1);
   QCOMPARE(window.table->item(0, 0)->text(), QStringLiteral("example.txt"));
+  window.show();
+  window.table->selectRow(0);
+  window.table->setFocus();
+  QTest::keyClick(window.table, Qt::Key_Space);
+  QTRY_COMPARE_WITH_TIMEOUT(window.previewCount, 1, 30000);
+  QCOMPARE(window.previewContent, QByteArray("test content"));
+  QCOMPARE(window.previewName, QStringLiteral("example.txt"));
+  QVERIFY(!QFileInfo::exists(window.previewFilePath));
+  window.tree->setCurrentItem(window.folders.value(QString()));
+  QCOMPARE(window.table->rowCount(), 1);
+  window.table->selectRow(0);
+  QTest::keyClick(window.table, Qt::Key_Space);
+  QCOMPARE(window.previewCount, 1);
+  QCOMPARE(window.operation, MainWindow::None);
 
   QVERIFY(base.mkdir(QStringLiteral("output")));
   const QString destination = base.filePath(QStringLiteral("output"));
