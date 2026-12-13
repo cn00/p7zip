@@ -20,6 +20,9 @@ make -C qt-ui -j4 7zz
 
 On macOS, run `open qt-ui/build/p7zip-gui.app`; on Linux, run
 `./qt-ui/build/p7zip-gui`.
+The Linux CI GUI archive contains `p7zip-gui` and `7zz` in the same directory;
+run `./p7zip-gui` after extraction. It requires the system Qt 5 Widgets runtime
+and a Qt platform plugin; the Qt libraries are not bundled.
 The interface searches for a configured
 executable, `P7ZIP_7ZZ`, `7zz` beside the application executable, and then
 `7zz` or `7z` on `PATH`, in that order. Use Settings to select an executable

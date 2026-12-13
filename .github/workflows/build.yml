@@ -1,7 +1,9 @@
-name: "macOS Build"
+name: "macOS and Linux Build"
 
 on:
   workflow_dispatch:
+  push:
+
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -13,8 +15,8 @@ env:
   BUNDLE_PATH: "CPP/7zip/Bundles/Alone2"
 
 jobs:
-  macos-clang:
-    name: macOS Clang ${{ matrix.target }} (${{ matrix.asm_name }})
+  build:
+    name: Build ${{ matrix.os }} ${{ matrix.target }} (${{ matrix.asm_name }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -22,15 +24,29 @@ jobs:
       matrix:
         include:
           - target: arm64
+            os: macos
             runner: macos-latest
             makefile: cmpl_mac_arm64.mak
             asm_name: Clang as
             output_dir: m_arm64
           - target: x64
+            os: macos
             runner: macos-15-intel
             makefile: cmpl_mac_x64.mak
             asm_name: Clang as
             output_dir: m_x64
+          - target: arm64
+            os: linux
+            runner: ubuntu-24.04-arm
+            makefile: cmpl_gcc_arm64.mak
+            asm_name: C
+            output_dir: g_arm64
+          - target: x64
+            os: linux
+            runner: ubuntu-24.04
+            makefile: cmpl_gcc_x64.mak
+            asm_name: C
+            output_dir: g_x64
 
     steps:
       - name: Checkout repository
@@ -45,19 +61,22 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Normalize line endings
-        run: find . -name "*.mak" -exec sed -i '' 's/\r$//' {} \;
+        run: find . -name "*.mak" -exec perl -pi -e 's/\r$//' {} \;
 
       - name: Build
         run: |
           cd ${{ env.BUNDLE_PATH }}
-          make_args=(-j$(sysctl -n hw.ncpu) -f ../../${{ matrix.makefile }})
+          make_args=(-j"$(getconf _NPROCESSORS_ONLN)" -f ../../${{ matrix.makefile }})
+          if [ "${{ matrix.os }}" = linux ]; then
+            make_args+=(USE_ASM=)
+          fi
           make "${make_args[@]}" > build.log 2>&1 || { tail -100 build.log; exit 1; }
 
       - name: Upload build log (on failure)
         if: failure()
         uses: actions/upload-artifact@v6
         with:
-          name: log-macos-clang-${{ matrix.target }}
+          name: log-${{ matrix.os }}-${{ matrix.target }}
           path: ${{ env.BUNDLE_PATH }}/build.log
           if-no-files-found: warn
           retention-days: 7
@@ -79,7 +98,7 @@ jobs:
           "${{ steps.locate.outputs.path }}" b -md22 -mtic=31 -mmt2 -bt
 
       - name: Install Qt (Intel)
-        if: matrix.target == 'x64'
+        if: matrix.os == 'macos' && matrix.target == 'x64'
         uses: jurplel/install-qt-action@v4
         with:
           version: "5.15.2"
@@ -87,34 +106,49 @@ jobs:
           cache: true
 
       - name: Install Qt (Apple Silicon)
-        if: matrix.target == 'arm64'
+        if: matrix.os == 'macos' && matrix.target == 'arm64'
         run: |
           brew install qt@5
           echo "$(brew --prefix qt@5)/bin" >> "$GITHUB_PATH"
 
+      - name: Install Qt (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qtbase5-dev qt5-qmake
+
       - name: Build and test Qt app
         run: |
-          make -C qt-ui -j"$(sysctl -n hw.ncpu)"
+          make -C qt-ui -j"$(getconf _NPROCESSORS_ONLN)"
           P7ZIP_TEST_ENGINE="${{ steps.locate.outputs.path }}" make -C qt-ui test
 
       - name: Package Qt app
         id: package_app
         run: |
-          APP="qt-ui/build/p7zip-gui.app"
-          cp "${{ steps.locate.outputs.path }}" "$APP/Contents/MacOS/7zz"
-          chmod +x "$APP/Contents/MacOS/7zz"
-          macdeployqt "$APP"
-          "$APP/Contents/MacOS/7zz" i > /dev/null
-          codesign --force --deep --sign - "$APP"
-          codesign --verify --deep --strict "$APP"
-          PKG_NAME="7z${{ steps.version.outputs.version }}-mac-${{ matrix.target }}-gui.zip"
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "$PKG_NAME"
+          if [ "${{ matrix.os }}" = macos ]; then
+            APP="qt-ui/build/p7zip-gui.app"
+            cp "${{ steps.locate.outputs.path }}" "$APP/Contents/MacOS/7zz"
+            chmod +x "$APP/Contents/MacOS/7zz"
+            macdeployqt "$APP"
+            "$APP/Contents/MacOS/7zz" i > /dev/null
+            codesign --force --deep --sign - "$APP"
+            codesign --verify --deep --strict "$APP"
+            PKG_NAME="7z${{ steps.version.outputs.version }}-mac-${{ matrix.target }}-gui.zip"
+            ditto -c -k --sequesterRsrc --keepParent "$APP" "$PKG_NAME"
+          else
+            mkdir -p package-gui
+            cp qt-ui/build/p7zip-gui package-gui/p7zip-gui
+            cp "${{ steps.locate.outputs.path }}" package-gui/7zz
+            cp qt-ui/README.md package-gui/README.md
+            PKG_NAME="7z${{ steps.version.outputs.version }}-linux-${{ matrix.target }}-gui.tar.xz"
+            tar -cJf "$PKG_NAME" -C package-gui .
+          fi
           echo "package=$PKG_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Upload Qt app
         uses: actions/upload-artifact@v6
         with:
-          name: 7z${{ steps.version.outputs.version }}-mac-${{ matrix.target }}-gui
+          name: 7z${{ steps.version.outputs.version }}-${{ matrix.os }}-${{ matrix.target }}-gui
           path: ${{ steps.package_app.outputs.package }}
           if-no-files-found: error
           retention-days: 7
@@ -124,7 +158,7 @@ jobs:
         id: package
         run: |
           VERSION="${{ steps.version.outputs.version }}"
-          PKG_NAME="7z${VERSION}-mac-${{ matrix.target }}"
+          PKG_NAME="7z${VERSION}-${{ matrix.os }}-${{ matrix.target }}"
           mkdir -p package
           cp "${{ steps.locate.outputs.path }}" package/7zz
           chmod +x package/7zz
@@ -134,7 +168,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v6
         with:
-          name: 7z${{ steps.version.outputs.version }}-mac-${{ matrix.target }}
+          name: 7z${{ steps.version.outputs.version }}-${{ matrix.os }}-${{ matrix.target }}
           path: ${{ steps.package.outputs.package }}
           if-no-files-found: error
           retention-days: 7
