@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
   push:
 
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -24,13 +23,13 @@ jobs:
       matrix:
         include:
           - target: arm64
-            os: macos
+            os: mac
             runner: macos-latest
             makefile: cmpl_mac_arm64.mak
             asm_name: Clang as
             output_dir: m_arm64
           - target: x64
-            os: macos
+            os: mac
             runner: macos-15-intel
             makefile: cmpl_mac_x64.mak
             asm_name: Clang as
@@ -98,7 +97,7 @@ jobs:
           "${{ steps.locate.outputs.path }}" b -md22 -mtic=31 -mmt2 -bt
 
       - name: Install Qt (Intel)
-        if: matrix.os == 'macos' && matrix.target == 'x64'
+        if: matrix.os == 'mac' && matrix.target == 'x64'
         uses: jurplel/install-qt-action@v4
         with:
           version: "5.15.2"
@@ -106,7 +105,7 @@ jobs:
           cache: true
 
       - name: Install Qt (Apple Silicon)
-        if: matrix.os == 'macos' && matrix.target == 'arm64'
+        if: matrix.os == 'mac' && matrix.target == 'arm64'
         run: |
           brew install qt@5
           echo "$(brew --prefix qt@5)/bin" >> "$GITHUB_PATH"
@@ -125,7 +124,7 @@ jobs:
       - name: Package Qt app
         id: package_app
         run: |
-          if [ "${{ matrix.os }}" = macos ]; then
+          if [ "${{ matrix.os }}" = mac ]; then
             APP="qt-ui/build/p7zip-gui.app"
             cp "${{ steps.locate.outputs.path }}" "$APP/Contents/MacOS/7zz"
             chmod +x "$APP/Contents/MacOS/7zz"
