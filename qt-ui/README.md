@@ -12,11 +12,15 @@ From the repository root:
 make -C qt-ui -j4
 ```
 
+To also build and bundle the project's `7zz` beside the application executable:
+
+```sh
+make -C qt-ui -j4 7zz
+```
+
 On macOS, run `open qt-ui/build/p7zip-gui.app`; on Linux, run
 `./qt-ui/build/p7zip-gui`.
-The app requires an independently built or installed `7zz`. To build the
-project's engine, run `make -f makefile.gcc` in `CPP/7zip/Bundles/Alone2`;
-the executable is written to `_o/7zz`. The interface searches for a configured
+The interface searches for a configured
 executable, `P7ZIP_7ZZ`, `7zz` beside the application executable, and then
 `7zz` or `7z` on `PATH`, in that order. Use Settings to select an executable
 explicitly. Available formats depend on the selected engine and its codecs.

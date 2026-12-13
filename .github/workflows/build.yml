@@ -16,7 +16,7 @@ jobs:
   macos-clang:
     name: macOS Clang ${{ matrix.target }} (${{ matrix.asm_name }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -27,7 +27,7 @@ jobs:
             asm_name: Clang as
             output_dir: m_arm64
           - target: x64
-            runner: macos-latest
+            runner: macos-15-intel
             makefile: cmpl_mac_x64.mak
             asm_name: Clang as
             output_dir: m_x64
@@ -77,6 +77,48 @@ jobs:
         run: |
           chmod +x "${{ steps.locate.outputs.path }}"
           "${{ steps.locate.outputs.path }}" b -md22 -mtic=31 -mmt2 -bt
+
+      - name: Install Qt (Intel)
+        if: matrix.target == 'x64'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "5.15.2"
+          arch: clang_64
+          cache: true
+
+      - name: Install Qt (Apple Silicon)
+        if: matrix.target == 'arm64'
+        run: |
+          brew install qt@5
+          echo "$(brew --prefix qt@5)/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test Qt app
+        run: |
+          make -C qt-ui -j"$(sysctl -n hw.ncpu)"
+          P7ZIP_TEST_ENGINE="${{ steps.locate.outputs.path }}" make -C qt-ui test
+
+      - name: Package Qt app
+        id: package_app
+        run: |
+          APP="qt-ui/build/p7zip-gui.app"
+          cp "${{ steps.locate.outputs.path }}" "$APP/Contents/MacOS/7zz"
+          chmod +x "$APP/Contents/MacOS/7zz"
+          macdeployqt "$APP"
+          "$APP/Contents/MacOS/7zz" i > /dev/null
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          PKG_NAME="7z${{ steps.version.outputs.version }}-mac-${{ matrix.target }}-gui.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$PKG_NAME"
+          echo "package=$PKG_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Qt app
+        uses: actions/upload-artifact@v6
+        with:
+          name: 7z${{ steps.version.outputs.version }}-mac-${{ matrix.target }}-gui
+          path: ${{ steps.package_app.outputs.package }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
 
       - name: Package binary
         id: package
