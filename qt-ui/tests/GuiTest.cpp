@@ -39,6 +39,7 @@ private slots:
 
 void GuiTest::archiveWorkflow()
 {
+  QVERIFY(!QIcon(QStringLiteral(":/icons/7zip.png")).isNull());
   QString engine = qEnvironmentVariable("P7ZIP_TEST_ENGINE");
   if (engine.isEmpty())
     engine = QStandardPaths::findExecutable(QStringLiteral("7zz"));

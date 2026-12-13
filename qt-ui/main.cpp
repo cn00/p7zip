@@ -10,6 +10,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHeaderView>
+#include <QIcon>
 #include <QImageReader>
 #include <QKeyEvent>
 #include <QLabel>
@@ -604,6 +605,7 @@ int main(int argc, char **argv)
   QApplication application(argc, argv);
   QCoreApplication::setOrganizationName(QStringLiteral("p7zip"));
   QCoreApplication::setApplicationName(QStringLiteral("p7zip-gui"));
+  application.setWindowIcon(QIcon(QStringLiteral(":/icons/7zip.png")));
   MainWindow window;
   window.show();
   return application.exec();
