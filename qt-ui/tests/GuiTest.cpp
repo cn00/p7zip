@@ -1,0 +1,80 @@
+#include <QtWidgets>
+#include <QtTest>
+#include <QProcess>
+#include <QSettings>
+#include <QTemporaryDir>
+
+#define private public
+#define main p7zipApplicationMain
+#include "../main.cpp"
+#undef main
+#undef private
+
+class GuiTest : public QObject
+{
+  Q_OBJECT
+private slots:
+  void archiveWorkflow();
+};
+
+void GuiTest::archiveWorkflow()
+{
+  QString engine = qEnvironmentVariable("P7ZIP_TEST_ENGINE");
+  if (engine.isEmpty())
+    engine = QStandardPaths::findExecutable(QStringLiteral("7zz"));
+  if (engine.isEmpty())
+    engine = QStandardPaths::findExecutable(QStringLiteral("7z"));
+  if (engine.isEmpty())
+    QSKIP("No 7zz or 7z executable available");
+
+  QTemporaryDir temporary;
+  QVERIFY(temporary.isValid());
+  QDir base(temporary.path());
+  QVERIFY(base.mkpath(QStringLiteral("input/nested")));
+  QFile file(base.filePath(QStringLiteral("input/nested/example.txt")));
+  QVERIFY(file.open(QIODevice::WriteOnly));
+  QCOMPARE(file.write("test content"), qint64(12));
+  file.close();
+
+  QCoreApplication::setOrganizationName(QStringLiteral("p7zip-test"));
+  QCoreApplication::setApplicationName(QStringLiteral("p7zip-gui-test"));
+  QSettings().setValue(QStringLiteral("engine"), engine);
+  MainWindow window;
+  QCOMPARE(window.centralWidget()->layout()->count(), 1);
+  const QString archive = base.filePath(QStringLiteral("archive.7z"));
+  window.pendingArchive = archive;
+  window.start(MainWindow::Creating, QStringList() << QStringLiteral("a") << QStringLiteral("-bd")
+      << QStringLiteral("-sccUTF-8") << QStringLiteral("--") << archive << QStringLiteral("input"), temporary.path());
+  QTRY_VERIFY_WITH_TIMEOUT(window.operation == MainWindow::None, 30000);
+  QCOMPARE(window.archivePath, archive);
+  QCOMPARE(window.windowTitle(), QDir::toNativeSeparators(archive) + QStringLiteral(" - p7zip"));
+  QVERIFY(window.folders.contains(QStringLiteral("input/nested")));
+  window.tree->setCurrentItem(window.folders.value(QStringLiteral("input/nested")));
+  QCOMPARE(window.table->rowCount(), 1);
+  QCOMPARE(window.table->item(0, 0)->text(), QStringLiteral("example.txt"));
+
+  QVERIFY(base.mkdir(QStringLiteral("output")));
+  const QString destination = base.filePath(QStringLiteral("output"));
+  window.pendingOutput = destination;
+  window.start(MainWindow::Extracting, QStringList() << QStringLiteral("x") << QStringLiteral("-bd")
+      << QStringLiteral("-sccUTF-8") << QStringLiteral("-aos")
+      << (QStringLiteral("-o") + destination) << QStringLiteral("--") << archive);
+  QTRY_VERIFY_WITH_TIMEOUT(window.operation == MainWindow::None, 30000);
+  QFile extracted(base.filePath(QStringLiteral("output/input/nested/example.txt")));
+  QVERIFY(extracted.open(QIODevice::ReadOnly));
+  QCOMPARE(extracted.readAll(), QByteArray("test content"));
+  extracted.close();
+  QVERIFY(extracted.open(QIODevice::WriteOnly | QIODevice::Truncate));
+  QCOMPARE(extracted.write("keep"), qint64(4));
+  extracted.close();
+  window.start(MainWindow::Extracting, QStringList() << QStringLiteral("x") << QStringLiteral("-bd")
+      << QStringLiteral("-sccUTF-8") << QStringLiteral("-aos")
+      << (QStringLiteral("-o") + destination) << QStringLiteral("--") << archive);
+  QTRY_VERIFY_WITH_TIMEOUT(window.operation == MainWindow::None, 30000);
+  QVERIFY(extracted.open(QIODevice::ReadOnly));
+  QCOMPARE(extracted.readAll(), QByteArray("keep"));
+  QSettings().clear();
+}
+
+QTEST_MAIN(GuiTest)
+#include "GuiTest.moc"

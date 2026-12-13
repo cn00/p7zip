@@ -1,0 +1,421 @@
+#include "ArchiveListing.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QCloseEvent>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHeaderView>
+#include <QMainWindow>
+#include <QMap>
+#include <QMenu>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QProcess>
+#include <QProgressBar>
+#include <QSettings>
+#include <QSplitter>
+#include <QStandardPaths>
+#include <QStatusBar>
+#include <QStyle>
+#include <QTableWidget>
+#include <QToolBar>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
+class MainWindow : public QMainWindow
+{
+public:
+  MainWindow();
+
+protected:
+  void closeEvent(QCloseEvent *event) override;
+
+private:
+  enum Operation { None, Listing, Creating, Extracting };
+  void openArchive();
+  void createArchive(bool folder);
+  void extractArchive();
+  void chooseEngine();
+  void start(Operation operation, const QStringList &arguments, const QString &workingDirectory = QString());
+  void finish(int exitCode, QProcess::ExitStatus exitStatus);
+  void showEntries(const QList<ArchiveEntry> &entries);
+  void showFolder(QTreeWidgetItem *item);
+  void setBusy(bool busy);
+  QString enginePath();
+  QTreeWidgetItem *ensureFolder(const QString &path);
+
+  QTreeWidget *tree;
+  QTableWidget *table;
+  QProgressBar *progress;
+  QAction *openAction;
+  QAction *createAction;
+  QAction *extractAction;
+  QAction *engineAction;
+  QAction *cancelAction;
+  QProcess process;
+  Operation operation = None;
+  QString archivePath;
+  QString pendingArchive;
+  QString pendingOutput;
+  QByteArray output;
+  QByteArray errors;
+  QList<ArchiveEntry> archiveEntries;
+  QMap<QString, QTreeWidgetItem *> folders;
+  bool cancelled = false;
+};
+
+MainWindow::MainWindow()
+{
+  setWindowTitle(tr("p7zip"));
+  resize(1000, 620);
+  setAcceptDrops(false);
+
+  QToolBar *toolbar = addToolBar(tr("Archive"));
+  toolbar->setMovable(false);
+  toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+  openAction = toolbar->addAction(style()->standardIcon(QStyle::SP_DialogOpenButton), tr("Open"));
+  createAction = toolbar->addAction(style()->standardIcon(QStyle::SP_FileDialogNewFolder), tr("Create"));
+  QMenu *createMenu = new QMenu(this);
+  QAction *createFilesAction = createMenu->addAction(tr("From files..."));
+  QAction *createFolderAction = createMenu->addAction(tr("From folder..."));
+  createAction->setMenu(createMenu);
+  extractAction = toolbar->addAction(style()->standardIcon(QStyle::SP_DialogSaveButton), tr("Extract"));
+  toolbar->addSeparator();
+  cancelAction = toolbar->addAction(style()->standardIcon(QStyle::SP_DialogCancelButton), tr("Cancel"));
+  cancelAction->setVisible(false);
+  engineAction = menuBar()->addMenu(tr("Settings"))->addAction(tr("Choose 7zz executable..."));
+
+  QWidget *content = new QWidget(this);
+  QVBoxLayout *layout = new QVBoxLayout(content);
+  QSplitter *splitter = new QSplitter;
+  tree = new QTreeWidget;
+  tree->setHeaderLabel(tr("Folders"));
+  tree->setMinimumWidth(150);
+  table = new QTableWidget;
+  table->setColumnCount(3);
+  table->setHorizontalHeaderLabels(QStringList() << tr("Name") << tr("Size") << tr("Modified"));
+  table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+  table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+  table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+  table->verticalHeader()->hide();
+  table->setSelectionBehavior(QAbstractItemView::SelectRows);
+  table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  table->setAlternatingRowColors(true);
+  splitter->addWidget(tree);
+  splitter->addWidget(table);
+  splitter->setStretchFactor(1, 1);
+  splitter->setSizes(QList<int>() << 230 << 770);
+  layout->addWidget(splitter);
+  setCentralWidget(content);
+  progress = new QProgressBar;
+  progress->setRange(0, 0);
+  progress->setFixedWidth(130);
+  progress->hide();
+  statusBar()->addPermanentWidget(progress);
+  statusBar()->showMessage(tr("Ready"));
+  extractAction->setEnabled(false);
+
+  connect(openAction, &QAction::triggered, this, [this] { openArchive(); });
+  connect(createFilesAction, &QAction::triggered, this, [this] { createArchive(false); });
+  connect(createFolderAction, &QAction::triggered, this, [this] { createArchive(true); });
+  connect(extractAction, &QAction::triggered, this, [this] { extractArchive(); });
+  connect(engineAction, &QAction::triggered, this, [this] { chooseEngine(); });
+  connect(cancelAction, &QAction::triggered, this, [this] { cancelled = true; process.kill(); });
+  connect(tree, &QTreeWidget::currentItemChanged, this,
+      [this](QTreeWidgetItem *item) { showFolder(item); });
+  connect(table, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+    QTableWidgetItem *item = table->item(row, 0);
+    if (item && item->data(Qt::UserRole).isValid() && folders.contains(item->data(Qt::UserRole).toString()))
+      tree->setCurrentItem(folders.value(item->data(Qt::UserRole).toString()));
+  });
+  connect(&process, &QProcess::readyReadStandardOutput, this, [this] { output += process.readAllStandardOutput(); });
+  connect(&process, &QProcess::readyReadStandardError, this, [this] { errors += process.readAllStandardError(); });
+  connect(&process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+      this, [this](int code, QProcess::ExitStatus status) { finish(code, status); });
+  connect(&process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+    if (error == QProcess::FailedToStart)
+    {
+      errors += process.errorString().toUtf8();
+      finish(-1, QProcess::CrashExit);
+    }
+  });
+}
+
+QString MainWindow::enginePath()
+{
+  QSettings settings;
+  QString path = settings.value(QStringLiteral("engine")).toString();
+  if (!path.isEmpty() && QFileInfo(path).isExecutable())
+    return path;
+  path = qEnvironmentVariable("P7ZIP_7ZZ");
+  if (!path.isEmpty() && QFileInfo(path).isExecutable())
+    return path;
+  path = QCoreApplication::applicationDirPath() + QStringLiteral("/7zz");
+  if (QFileInfo(path).isExecutable())
+    return path;
+  path = QStandardPaths::findExecutable(QStringLiteral("7zz"));
+  return path.isEmpty() ? QStandardPaths::findExecutable(QStringLiteral("7z")) : path;
+}
+
+void MainWindow::chooseEngine()
+{
+  const QString path = QFileDialog::getOpenFileName(this, tr("Choose 7zz executable"));
+  if (path.isEmpty())
+    return;
+  if (!QFileInfo(path).isExecutable())
+  {
+    QMessageBox::warning(this, tr("Invalid executable"), tr("Choose an executable file."));
+    return;
+  }
+  QSettings().setValue(QStringLiteral("engine"), path);
+}
+
+void MainWindow::openArchive()
+{
+  const QString path = QFileDialog::getOpenFileName(this, tr("Open archive"));
+  if (path.isEmpty())
+    return;
+  pendingArchive = path;
+  start(Listing, QStringList() << QStringLiteral("l") << QStringLiteral("-slt")
+      << QStringLiteral("-sccUTF-8") << QStringLiteral("--") << path);
+}
+
+void MainWindow::createArchive(bool folder)
+{
+  QStringList files;
+  if (folder)
+  {
+    const QString directory = QFileDialog::getExistingDirectory(this, tr("Choose folder to compress"));
+    if (!directory.isEmpty())
+      files.append(directory);
+  }
+  else
+    files = QFileDialog::getOpenFileNames(this, tr("Choose files to compress"));
+  if (files.isEmpty())
+    return;
+  const QString workingDirectory = QFileInfo(files.first()).absolutePath();
+  for (const QString &file : files)
+    if (QFileInfo(file).absolutePath() != workingDirectory)
+    {
+      QMessageBox::warning(this, tr("Different folders"), tr("Choose files from the same folder, or create an archive from a folder."));
+      return;
+    }
+  const QString sevenZipFilter = tr("7z archive (*.7z)");
+  const QString zipFilter = tr("ZIP archive (*.zip)");
+  QString selectedFilter = sevenZipFilter;
+  QString path = QFileDialog::getSaveFileName(this, tr("Create archive"),
+      workingDirectory + QStringLiteral("/archive"),
+      sevenZipFilter + QStringLiteral(";;") + zipFilter, &selectedFilter);
+  if (path.isEmpty())
+    return;
+  const QString extension = selectedFilter == zipFilter ? QStringLiteral(".zip") : QStringLiteral(".7z");
+  if (QFileInfo(path).suffix().isEmpty())
+    path += extension;
+  if (!path.endsWith(extension, Qt::CaseInsensitive))
+  {
+    QMessageBox::warning(this, tr("Archive format"), tr("The filename must end in %1 for the selected format.").arg(extension));
+    return;
+  }
+  if (folder && QDir(files.first()).relativeFilePath(path).split(QLatin1Char('/')).first() != QLatin1String(".."))
+  {
+    QMessageBox::warning(this, tr("Invalid archive location"), tr("Choose a location outside the folder being compressed."));
+    return;
+  }
+  if (QFileInfo::exists(path))
+  {
+    QMessageBox::warning(this, tr("Archive already exists"), tr("Choose a new archive name to avoid modifying an existing file."));
+    return;
+  }
+  pendingArchive = path;
+  QStringList arguments = QStringList() << QStringLiteral("a") << QStringLiteral("-bd")
+      << QStringLiteral("-sccUTF-8") << QStringLiteral("--") << path;
+  for (const QString &file : files)
+    arguments.append(QFileInfo(file).fileName());
+  start(Creating, arguments, workingDirectory);
+}
+
+void MainWindow::extractArchive()
+{
+  if (archivePath.isEmpty())
+    return;
+  const QString directory = QFileDialog::getExistingDirectory(this, tr("Choose extraction folder"),
+      QFileInfo(archivePath).absolutePath());
+  if (directory.isEmpty())
+    return;
+  pendingOutput = directory;
+  start(Extracting, QStringList() << QStringLiteral("x") << QStringLiteral("-bd")
+      << QStringLiteral("-sccUTF-8") << QStringLiteral("-aos")
+      << (QStringLiteral("-o") + directory) << QStringLiteral("--") << archivePath);
+}
+
+void MainWindow::start(Operation nextOperation, const QStringList &arguments, const QString &workingDirectory)
+{
+  QString engine = enginePath();
+  if (engine.isEmpty())
+  {
+    QMessageBox::information(this, tr("7zz not found"), tr("Choose the 7zz executable to continue."));
+    chooseEngine();
+    engine = enginePath();
+    if (engine.isEmpty())
+      return;
+  }
+  operation = nextOperation;
+  output.clear();
+  errors.clear();
+  cancelled = false;
+  setBusy(true);
+  statusBar()->showMessage(nextOperation == Listing ? tr("Opening archive...") :
+      nextOperation == Creating ? tr("Creating archive...") : tr("Extracting archive..."));
+  process.setWorkingDirectory(workingDirectory);
+  process.start(engine, arguments);
+  process.closeWriteChannel();
+}
+
+void MainWindow::finish(int exitCode, QProcess::ExitStatus exitStatus)
+{
+  output += process.readAllStandardOutput();
+  errors += process.readAllStandardError();
+  const Operation completed = operation;
+  operation = None;
+  setBusy(false);
+  if (cancelled)
+  {
+    statusBar()->showMessage(tr("Cancelled. Partial output may remain."));
+    return;
+  }
+  if (exitStatus != QProcess::NormalExit || exitCode != 0)
+  {
+    const QString detail = QString::fromUtf8(errors + '\n' + output).trimmed();
+    QMessageBox::warning(this, tr("Operation failed"), detail.isEmpty() ? tr("7zz exited with code %1.").arg(exitCode) : detail.right(6000));
+    statusBar()->showMessage(tr("Operation failed"));
+    return;
+  }
+  if (completed == Listing)
+  {
+    archivePath = pendingArchive;
+    showEntries(parseArchiveListing(QString::fromUtf8(output)));
+    setWindowTitle(QDir::toNativeSeparators(archivePath) + QStringLiteral(" - p7zip"));
+    extractAction->setEnabled(true);
+    statusBar()->showMessage(tr("%1 items").arg(archiveEntries.size()));
+  }
+  else if (completed == Creating)
+  {
+    start(Listing, QStringList() << QStringLiteral("l") << QStringLiteral("-slt")
+        << QStringLiteral("-sccUTF-8") << QStringLiteral("--") << pendingArchive);
+  }
+  else if (completed == Extracting)
+    statusBar()->showMessage(tr("Extracted to %1. Existing files were skipped.").arg(pendingOutput));
+}
+
+void MainWindow::setBusy(bool busy)
+{
+  openAction->setEnabled(!busy);
+  createAction->setEnabled(!busy);
+  extractAction->setEnabled(!busy && !archivePath.isEmpty());
+  engineAction->setEnabled(!busy);
+  cancelAction->setVisible(busy);
+  progress->setVisible(busy);
+}
+
+QTreeWidgetItem *MainWindow::ensureFolder(const QString &path)
+{
+  if (folders.contains(path))
+    return folders.value(path);
+  const int separator = path.lastIndexOf(QLatin1Char('/'));
+  const QString parent = separator < 0 ? QString() : path.left(separator);
+  const QString name = separator < 0 ? path : path.mid(separator + 1);
+  QTreeWidgetItem *item = new QTreeWidgetItem(ensureFolder(parent), QStringList(name));
+  item->setData(0, Qt::UserRole, path);
+  item->setIcon(0, style()->standardIcon(QStyle::SP_DirIcon));
+  folders.insert(path, item);
+  return item;
+}
+
+void MainWindow::showEntries(const QList<ArchiveEntry> &entries)
+{
+  tree->clear();
+  table->setRowCount(0);
+  folders.clear();
+  archiveEntries = entries;
+  QTreeWidgetItem *root = new QTreeWidgetItem(tree, QStringList(QFileInfo(archivePath).fileName()));
+  root->setData(0, Qt::UserRole, QString());
+  root->setIcon(0, style()->standardIcon(QStyle::SP_DirIcon));
+  folders.insert(QString(), root);
+  for (const ArchiveEntry &entry : archiveEntries)
+  {
+    QString path = entry.path;
+    while (path.endsWith(QLatin1Char('/')))
+      path.chop(1);
+    const int separator = path.lastIndexOf(QLatin1Char('/'));
+    const QString parent = separator < 0 ? QString() : path.left(separator);
+    ensureFolder(entry.directory ? path : parent);
+  }
+  root->setExpanded(true);
+  tree->setCurrentItem(root);
+  showFolder(root);
+}
+
+void MainWindow::showFolder(QTreeWidgetItem *item)
+{
+  table->setRowCount(0);
+  if (!item)
+    return;
+  const QString folder = item->data(0, Qt::UserRole).toString();
+  for (int index = 0; index < item->childCount(); ++index)
+  {
+    QTreeWidgetItem *child = item->child(index);
+    const int row = table->rowCount();
+    table->insertRow(row);
+    QTableWidgetItem *name = new QTableWidgetItem(child->icon(0), child->text(0));
+    name->setData(Qt::UserRole, child->data(0, Qt::UserRole));
+    table->setItem(row, 0, name);
+    table->setItem(row, 1, new QTableWidgetItem(QStringLiteral("--")));
+    table->setItem(row, 2, new QTableWidgetItem);
+  }
+  for (const ArchiveEntry &entry : archiveEntries)
+  {
+    if (entry.directory)
+      continue;
+    const int separator = entry.path.lastIndexOf(QLatin1Char('/'));
+    const QString parent = separator < 0 ? QString() : entry.path.left(separator);
+    if (parent != folder)
+      continue;
+    const int row = table->rowCount();
+    table->insertRow(row);
+    QTableWidgetItem *name = new QTableWidgetItem(style()->standardIcon(QStyle::SP_FileIcon), entry.path.mid(separator + 1));
+    table->setItem(row, 0, name);
+    QTableWidgetItem *size = new QTableWidgetItem(entry.size.isEmpty() ? QStringLiteral("--") : entry.size);
+    size->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    table->setItem(row, 1, size);
+    table->setItem(row, 2, new QTableWidgetItem(entry.modified));
+  }
+}
+
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+  if (process.state() != QProcess::NotRunning &&
+      QMessageBox::question(this, tr("Operation in progress"), tr("Cancel the current operation and quit?")) != QMessageBox::Yes)
+  {
+    event->ignore();
+    return;
+  }
+  if (process.state() != QProcess::NotRunning)
+  {
+    cancelled = true;
+    process.kill();
+    process.waitForFinished(3000);
+  }
+  event->accept();
+}
+
+int main(int argc, char **argv)
+{
+  QApplication application(argc, argv);
+  QCoreApplication::setOrganizationName(QStringLiteral("p7zip"));
+  QCoreApplication::setApplicationName(QStringLiteral("p7zip-gui"));
+  MainWindow window;
+  window.show();
+  return application.exec();
+}
