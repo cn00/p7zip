@@ -20,6 +20,10 @@ make -C qt-ui -j4 7zz
 
 On macOS, run `open qt-ui/build/p7zip-gui.app`; on Linux, run
 `./qt-ui/build/p7zip-gui`.
+The macOS app declares common archive types for Finder's Open With menu. If it
+does not appear, move the app to Applications and open it once, or register it
+with `/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /path/to/p7zip-gui.app`.
+The app does not change default file associations.
 On Windows, the CI GUI ZIP contains `p7zip-gui.exe`, `7zz.exe`, and the Qt 5 runtime;
 extract the ZIP and run `p7zip-gui.exe`.
 The Linux CI GUI archive contains `p7zip-gui` and `7zz` in the same directory;

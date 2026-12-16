@@ -52,8 +52,18 @@ class GuiTest : public QObject
   Q_OBJECT
 private slots:
   void selectionOnDrag();
+  void openArguments();
   void archiveWorkflow();
 };
+
+void GuiTest::openArguments()
+{
+  QCOMPARE(archiveFromArguments(QStringList() << QStringLiteral("p7zip-gui")
+      << QStringLiteral("-psn_0_123") << QStringLiteral("/tmp/test archive.7z")),
+      QStringLiteral("/tmp/test archive.7z"));
+  QVERIFY(archiveFromArguments(QStringList() << QStringLiteral("p7zip-gui")
+      << QStringLiteral("-psn_0_123")).isEmpty());
+}
 
 void GuiTest::selectionOnDrag()
 {
@@ -140,6 +150,20 @@ void GuiTest::archiveWorkflow()
   QTRY_VERIFY_WITH_TIMEOUT(window.operation == MainWindow::None, 30000);
   QCOMPARE(window.archivePath, archive);
   QCOMPARE(window.windowTitle(), QDir::toNativeSeparators(archive) + QStringLiteral(" - p7zip"));
+  FileOpenRouter router(&window);
+  QApplication::instance()->installEventFilter(&router);
+  const QString secondArchive = base.filePath(QStringLiteral("second.7z"));
+  QVERIFY(QFile::copy(archive, secondArchive));
+  window.openArchivePath(archive);
+  QFileOpenEvent openEvent(secondArchive);
+  QVERIFY(QCoreApplication::sendEvent(QApplication::instance(), &openEvent));
+  QTRY_COMPARE_WITH_TIMEOUT(window.archivePath, secondArchive, 30000);
+  QTRY_COMPARE_WITH_TIMEOUT(window.operation, MainWindow::None, 30000);
+  window.openArchivePath(archive);
+  QTRY_COMPARE_WITH_TIMEOUT(window.archivePath, archive, 30000);
+  QTRY_COMPARE_WITH_TIMEOUT(window.operation, MainWindow::None, 30000);
+  QCOMPARE(window.archivePath, archive);
+  QApplication::instance()->removeEventFilter(&router);
   QVERIFY(window.folders.contains(QStringLiteral("input/nested")));
   window.tree->setCurrentItem(window.folders.value(QStringLiteral("input/nested")));
   QCOMPARE(window.table->rowCount(), 1);

@@ -12,9 +12,12 @@ endif
 all: $(BUILD_DIR)/Makefile
 	$(MAKE) -C $(BUILD_DIR)
 
-$(BUILD_DIR)/Makefile: p7zip-gui.pro
+$(BUILD_DIR)/Makefile: p7zip-gui.pro Info.plist
 	mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(QMAKE) $(abspath p7zip-gui.pro)
+ifeq ($(shell uname -s),Darwin)
+	$(MAKE) -C $(BUILD_DIR) -B p7zip-gui.app/Contents/Info.plist
+endif
 
 7zz: all
 	$(MAKE) -C ../CPP/7zip/Bundles/Alone2 -f makefile.gcc O=$(ENGINE_DIR)

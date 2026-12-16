@@ -12,6 +12,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFileOpenEvent>
 #include <QHeaderView>
 #include <QIcon>
 #include <QImageReader>
@@ -76,6 +77,7 @@ class MainWindow : public QMainWindow
 {
 public:
   MainWindow();
+  void openArchivePath(const QString &path);
 
 protected:
   void closeEvent(QCloseEvent *event) override;
@@ -100,6 +102,7 @@ private:
   void showEntries(const QList<ArchiveEntry> &entries);
   void showFolder(QTreeWidgetItem *item);
   void setBusy(bool busy);
+  void openPendingRequest();
   QString enginePath();
   QTreeWidgetItem *ensureFolder(const QString &path);
 
@@ -117,6 +120,7 @@ private:
   Operation operation = None;
   QString archivePath;
   QString pendingArchive;
+  QString pendingOpenRequest;
   QString pendingOutput;
   QString previewPath;
   QSharedPointer<QTemporaryDir> previewDirectory;
@@ -280,11 +284,33 @@ void MainWindow::chooseEngine()
 void MainWindow::openArchive()
 {
   const QString path = QFileDialog::getOpenFileName(this, tr("Open archive"));
+  openArchivePath(path);
+}
+
+void MainWindow::openArchivePath(const QString &path)
+{
   if (path.isEmpty())
     return;
-  pendingArchive = path;
+  const QString absolutePath = QFileInfo(path).absoluteFilePath();
+  if (operation == Listing && pendingArchive == absolutePath)
+    return;
+  if (operation != None || preparingDrag || dragging)
+  {
+    pendingOpenRequest = absolutePath;
+    return;
+  }
+  pendingArchive = absolutePath;
   start(Listing, QStringList() << QStringLiteral("l") << QStringLiteral("-slt")
-      << QStringLiteral("-sccUTF-8") << QStringLiteral("--") << path);
+      << QStringLiteral("-sccUTF-8") << QStringLiteral("--") << pendingArchive);
+}
+
+void MainWindow::openPendingRequest()
+{
+  if (pendingOpenRequest.isEmpty() || operation != None || preparingDrag || dragging)
+    return;
+  const QString path = pendingOpenRequest;
+  pendingOpenRequest.clear();
+  openArchivePath(path);
 }
 
 void MainWindow::createArchive(bool folder)
@@ -458,7 +484,10 @@ void MainWindow::dragSelected()
   QScopedValueRollback<bool> dragGuard(dragging, true);
   const QStringList files = prepareDragFiles(selectedArchivePaths());
   if (files.isEmpty())
+  {
+    QTimer::singleShot(0, this, [this] { openPendingRequest(); });
     return;
+  }
   QList<QUrl> urls;
   for (const QString &file : files)
     urls.append(QUrl::fromLocalFile(file));
@@ -467,6 +496,7 @@ void MainWindow::dragSelected()
   QDrag *drag = new QDrag(table);
   drag->setMimeData(mime);
   drag->exec(Qt::CopyAction);
+  QTimer::singleShot(0, this, [this] { openPendingRequest(); });
 }
 
 void MainWindow::addToArchive(bool folder)
@@ -729,6 +759,7 @@ void MainWindow::finish(int exitCode, QProcess::ExitStatus exitStatus)
   const Operation completed = operation;
   operation = None;
   setBusy(false);
+  QTimer::singleShot(0, this, [this] { openPendingRequest(); });
   if (completed == Previewing && previewWriteFailed)
   {
     QMessageBox::warning(this, tr("Preview unavailable"), tr("Could not write the temporary preview file."));
@@ -883,6 +914,38 @@ void MainWindow::closeEvent(QCloseEvent *event)
   event->accept();
 }
 
+class FileOpenRouter : public QObject
+{
+public:
+  explicit FileOpenRouter(MainWindow *window) : QObject(window), window(window) {}
+
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override
+  {
+    if (event->type() == QEvent::FileOpen)
+    {
+      const QString path = static_cast<QFileOpenEvent *>(event)->file();
+      if (!path.isEmpty())
+      {
+        window->openArchivePath(path);
+        return true;
+      }
+    }
+    return QObject::eventFilter(watched, event);
+  }
+
+private:
+  MainWindow *window;
+};
+
+QString archiveFromArguments(const QStringList &arguments)
+{
+  for (int index = 1; index < arguments.size(); ++index)
+    if (!arguments.at(index).startsWith(QLatin1String("-psn_")))
+      return arguments.at(index);
+  return QString();
+}
+
 int main(int argc, char **argv)
 {
   QApplication application(argc, argv);
@@ -890,6 +953,11 @@ int main(int argc, char **argv)
   QCoreApplication::setApplicationName(QStringLiteral("p7zip-gui"));
   application.setWindowIcon(QIcon(QStringLiteral(":/icons/7zip.png")));
   MainWindow window;
+  FileOpenRouter router(&window);
+  application.installEventFilter(&router);
   window.show();
+  const QString path = archiveFromArguments(application.arguments());
+  if (!path.isEmpty())
+    QTimer::singleShot(0, &window, [&window, path] { window.openArchivePath(path); });
   return application.exec();
 }
