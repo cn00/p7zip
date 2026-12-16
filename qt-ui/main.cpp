@@ -28,6 +28,7 @@
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QSettings>
+#include <QScopedValueRollback>
 #include <QSharedPointer>
 #include <QShortcut>
 #include <QSplitter>
@@ -38,6 +39,7 @@
 #include <QTemporaryDir>
 #include <QTextCodec>
 #include <QTextEdit>
+#include <QTimer>
 #include <QToolBar>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -49,11 +51,25 @@ public:
   std::function<void()> startArchiveDrag;
 
 protected:
+  bool viewportEvent(QEvent *event) override
+  {
+    if (dragActive && (event->type() == QEvent::MouseButtonPress ||
+        event->type() == QEvent::MouseButtonRelease || event->type() == QEvent::MouseButtonDblClick ||
+        event->type() == QEvent::MouseMove))
+      return true;
+    return QTableWidget::viewportEvent(event);
+  }
+
   void startDrag(Qt::DropActions) override
   {
-    if (startArchiveDrag)
-      startArchiveDrag();
+    if (dragActive || !startArchiveDrag)
+      return;
+    QScopedValueRollback<bool> guard(dragActive, true);
+    startArchiveDrag();
   }
+
+private:
+  bool dragActive = false;
 };
 
 class MainWindow : public QMainWindow
@@ -112,6 +128,8 @@ private:
   QMap<QString, QTreeWidgetItem *> folders;
   bool cancelled = false;
   bool previewWriteFailed = false;
+  bool preparingDrag = false;
+  bool dragging = false;
 };
 
 #ifndef Q_OS_MAC
@@ -360,8 +378,9 @@ QStringList MainWindow::selectedArchivePaths() const
 
 QStringList MainWindow::prepareDragFiles(const QStringList &paths)
 {
-  if (paths.isEmpty() || archivePath.isEmpty() || operation != None)
+  if (paths.isEmpty() || archivePath.isEmpty() || operation != None || preparingDrag)
     return QStringList();
+  QScopedValueRollback<bool> preparationGuard(preparingDrag, true);
   const QString engine = enginePath();
   if (engine.isEmpty())
   {
@@ -382,7 +401,6 @@ QStringList MainWindow::prepareDragFiles(const QStringList &paths)
   arguments.append(paths);
   QProgressDialog progressDialog(tr("Preparing selected items..."), tr("Cancel"), 0, 0, this);
   progressDialog.setWindowModality(Qt::WindowModal);
-  progressDialog.setMinimumDuration(0);
   connect(&progressDialog, &QProgressDialog::canceled, &extraction, &QProcess::kill);
   QEventLoop loop;
   connect(&extraction, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), &loop, &QEventLoop::quit);
@@ -393,7 +411,7 @@ QStringList MainWindow::prepareDragFiles(const QStringList &paths)
   setBusy(true);
   extraction.start(engine, arguments);
   extraction.closeWriteChannel();
-  progressDialog.show();
+  QTimer::singleShot(500, &progressDialog, &QProgressDialog::show);
   loop.exec();
   setBusy(false);
   if (progressDialog.wasCanceled())
@@ -435,6 +453,9 @@ QStringList MainWindow::prepareDragFiles(const QStringList &paths)
 
 void MainWindow::dragSelected()
 {
+  if (dragging)
+    return;
+  QScopedValueRollback<bool> dragGuard(dragging, true);
   const QStringList files = prepareDragFiles(selectedArchivePaths());
   if (files.isEmpty())
     return;

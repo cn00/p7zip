@@ -4,6 +4,7 @@
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QElapsedTimer>
 
 #define private public
 #define main p7zipApplicationMain
@@ -31,12 +32,81 @@ private:
   }
 };
 
+class ProgressObserver : public QObject
+{
+public:
+  QElapsedTimer elapsed;
+  qint64 shownAfter = -1;
+
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override
+  {
+    if (event->type() == QEvent::Show && qobject_cast<QProgressDialog *>(watched) && shownAfter < 0)
+      shownAfter = elapsed.elapsed();
+    return false;
+  }
+};
+
 class GuiTest : public QObject
 {
   Q_OBJECT
 private slots:
+  void selectionOnDrag();
   void archiveWorkflow();
 };
+
+void GuiTest::selectionOnDrag()
+{
+  ArchiveTable table;
+  table.setColumnCount(1);
+  table.setRowCount(3);
+  table.setSelectionBehavior(QAbstractItemView::SelectRows);
+  table.setSelectionMode(QAbstractItemView::ExtendedSelection);
+  table.setDragEnabled(true);
+  for (int row = 0; row < 3; ++row)
+    table.setItem(row, 0, new QTableWidgetItem(QString::number(row)));
+  table.show();
+  QCoreApplication::processEvents();
+  table.selectionModel()->select(table.model()->index(0, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+  table.selectionModel()->select(table.model()->index(1, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+  QModelIndexList draggedRows;
+  int dragCalls = 0;
+  int selectionDuringDrag = 0;
+  table.startArchiveDrag = [&] {
+    ++dragCalls;
+    draggedRows = table.selectionModel()->selectedRows();
+    const QPoint other = table.visualItemRect(table.item(2, 0)).center();
+    QTest::mouseClick(table.viewport(), Qt::LeftButton, Qt::NoModifier, other);
+    selectionDuringDrag = table.selectionModel()->selectedRows().size();
+  };
+  const QPoint start = table.visualItemRect(table.item(1, 0)).center();
+  const QPoint end = start + QPoint(QApplication::startDragDistance() + 5, 0);
+  QTest::mousePress(table.viewport(), Qt::LeftButton, Qt::NoModifier, start);
+  QMouseEvent move(QEvent::MouseMove, end, table.viewport()->mapToGlobal(end),
+      Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(table.viewport(), &move);
+  QCoreApplication::sendEvent(table.viewport(), &move);
+  QTest::mouseRelease(table.viewport(), Qt::LeftButton, Qt::NoModifier, end);
+  QCOMPARE(dragCalls, 1);
+  QCOMPARE(draggedRows.size(), 2);
+  QCOMPARE(selectionDuringDrag, 2);
+  QCOMPARE(table.selectionModel()->selectedRows().size(), 2);
+  const QPoint other = table.visualItemRect(table.item(2, 0)).center();
+  QTest::mouseClick(table.viewport(), Qt::LeftButton, Qt::NoModifier, other);
+  QCOMPARE(table.selectionModel()->selectedRows().size(), 1);
+  QCOMPARE(table.selectionModel()->selectedRows().first().row(), 2);
+  const QPoint otherEnd = other + QPoint(QApplication::startDragDistance() + 5, 0);
+  QTest::mousePress(table.viewport(), Qt::LeftButton, Qt::NoModifier, other);
+  QMouseEvent nextMove(QEvent::MouseMove, otherEnd, table.viewport()->mapToGlobal(otherEnd),
+      Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(table.viewport(), &nextMove);
+  QCoreApplication::sendEvent(table.viewport(), &nextMove);
+  QTest::mouseRelease(table.viewport(), Qt::LeftButton, Qt::NoModifier, otherEnd);
+  QCOMPARE(dragCalls, 2);
+  QCOMPARE(draggedRows.size(), 1);
+  QCOMPARE(draggedRows.first().row(), 2);
+  QCOMPARE(selectionDuringDrag, 1);
+}
 
 void GuiTest::archiveWorkflow()
 {
@@ -84,7 +154,22 @@ void GuiTest::archiveWorkflow()
   QVERIFY(!QFileInfo::exists(window.previewFilePath));
   const QStringList selected = window.selectedArchivePaths();
   QCOMPARE(selected, QStringList() << QStringLiteral("input/nested/example.txt"));
+  ProgressObserver observer;
+  QApplication::instance()->installEventFilter(&observer);
+  observer.elapsed.start();
+  bool reentrantAttempted = false;
+  QStringList reentrantFiles;
+  const int previousDirectories = window.dragDirectories.size();
+  QTimer::singleShot(0, [&] {
+    reentrantAttempted = true;
+    reentrantFiles = window.prepareDragFiles(selected);
+  });
   const QStringList draggedFiles = window.prepareDragFiles(selected);
+  QApplication::instance()->removeEventFilter(&observer);
+  QVERIFY(observer.shownAfter < 0 || observer.shownAfter >= 450);
+  QVERIFY(reentrantAttempted);
+  QVERIFY(reentrantFiles.isEmpty());
+  QCOMPARE(window.dragDirectories.size(), previousDirectories + 1);
   QCOMPARE(draggedFiles.size(), 1);
   QFile draggedFile(draggedFiles.first());
   QVERIFY(draggedFile.open(QIODevice::ReadOnly));
