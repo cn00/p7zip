@@ -228,7 +228,7 @@ jobs:
             Pop-Location
           }
           $env:P7ZIP_TEST_ENGINE = (Resolve-Path CPP/7zip/Bundles/Alone2/x64/7zz.exe).Path
-          $env:QT_QPA_PLATFORM = 'offscreen'
+          $env:QT_QPA_PLATFORM = 'windows'
           $listTest = Get-ChildItem qt-ui/build/tests/list -Recurse -Filter tests.exe | Select-Object -First 1
           $guiTest = Get-ChildItem qt-ui/build/tests/gui -Recurse -Filter gui-tests.exe | Select-Object -First 1
           if (!$listTest -or !$guiTest) { throw 'Qt test executables not found' }
