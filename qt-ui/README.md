@@ -42,6 +42,10 @@ explicitly. Available formats depend on the selected engine and its codecs.
   Skip or Cancel; files chosen together must be in the same source folder.
 - Select files or folders in the list (or a folder in the tree) to delete them
   from the archive after confirmation. Folder deletion includes its children.
+- Drag selected list items to a file manager to extract copies. Keep holding
+  the mouse button while the selected items are prepared; temporary files are
+  removed when the application exits. Folders containing symbolic links cannot
+  be dragged out.
 - Extraction preserves paths and skips existing files. Cancelling an operation
   may leave a partially written archive or extracted files.
 - Password prompts and encrypted archives are not supported by this interface.

@@ -6,6 +6,9 @@
 #include <QCloseEvent>
 #include <QDialog>
 #include <QDir>
+#include <QDirIterator>
+#include <QDrag>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -19,8 +22,10 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QProcess>
 #include <QProgressBar>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QSettings>
 #include <QSharedPointer>
@@ -36,6 +41,20 @@
 #include <QToolBar>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <functional>
+
+class ArchiveTable : public QTableWidget
+{
+public:
+  std::function<void()> startArchiveDrag;
+
+protected:
+  void startDrag(Qt::DropActions) override
+  {
+    if (startArchiveDrag)
+      startArchiveDrag();
+  }
+};
 
 class MainWindow : public QMainWindow
 {
@@ -54,6 +73,9 @@ private:
   void addPaths(const QStringList &paths);
   void deleteSelected();
   void extractArchive();
+  void dragSelected();
+  QStringList selectedArchivePaths() const;
+  QStringList prepareDragFiles(const QStringList &paths);
   void previewSelected();
   virtual void showPreview();
   void chooseEngine();
@@ -82,6 +104,7 @@ private:
   QString pendingOutput;
   QString previewPath;
   QSharedPointer<QTemporaryDir> previewDirectory;
+  QList<QSharedPointer<QTemporaryDir> > dragDirectories;
   QFile previewFile;
   QByteArray output;
   QByteArray errors;
@@ -128,7 +151,10 @@ MainWindow::MainWindow()
   tree = new QTreeWidget;
   tree->setHeaderLabel(tr("Folders"));
   tree->setMinimumWidth(150);
-  table = new QTableWidget;
+  ArchiveTable *archiveTable = new ArchiveTable;
+  table = archiveTable;
+  archiveTable->setDragEnabled(true);
+  archiveTable->startArchiveDrag = [this] { dragSelected(); };
   table->setColumnCount(3);
   table->setHorizontalHeaderLabels(QStringList() << tr("Name") << tr("Size") << tr("Modified"));
   table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
@@ -309,6 +335,117 @@ void MainWindow::extractArchive()
   start(Extracting, QStringList() << QStringLiteral("x") << QStringLiteral("-bd")
       << QStringLiteral("-sccUTF-8") << QStringLiteral("-aos")
       << (QStringLiteral("-o") + directory) << QStringLiteral("--") << archivePath);
+}
+
+QStringList MainWindow::selectedArchivePaths() const
+{
+  QStringList paths;
+  const QModelIndexList rows = table->selectionModel()->selectedRows();
+  for (const QModelIndex &row : rows)
+  {
+    const QTableWidgetItem *item = table->item(row.row(), 0);
+    if (!item)
+      continue;
+    const QVariant filePath = item->data(Qt::UserRole + 1);
+    const QString path = filePath.isValid() ? filePath.toString() : item->data(Qt::UserRole).toString();
+    const QStringList parts = path.split(QLatin1Char('/'));
+    if (path.isEmpty() || QDir::isAbsolutePath(path) || parts.contains(QStringLiteral("..")) ||
+        parts.contains(QStringLiteral(".")) || parts.contains(QString()))
+      return QStringList();
+    if (!paths.contains(path))
+      paths.append(path);
+  }
+  return paths;
+}
+
+QStringList MainWindow::prepareDragFiles(const QStringList &paths)
+{
+  if (paths.isEmpty() || archivePath.isEmpty() || operation != None)
+    return QStringList();
+  const QString engine = enginePath();
+  if (engine.isEmpty())
+  {
+    QMessageBox::warning(this, tr("7zz not found"), tr("Choose the 7zz executable in Settings."));
+    return QStringList();
+  }
+  QSharedPointer<QTemporaryDir> directory(new QTemporaryDir);
+  if (!directory->isValid())
+  {
+    QMessageBox::warning(this, tr("Extraction failed"), tr("Could not create a temporary folder."));
+    return QStringList();
+  }
+  QProcess extraction;
+  extraction.setStandardOutputFile(QProcess::nullDevice());
+  QStringList arguments = QStringList() << QStringLiteral("x") << QStringLiteral("-bd")
+      << QStringLiteral("-spd") << QStringLiteral("-sccUTF-8")
+      << (QStringLiteral("-o") + directory->path()) << QStringLiteral("--") << archivePath;
+  arguments.append(paths);
+  QProgressDialog progressDialog(tr("Preparing selected items..."), tr("Cancel"), 0, 0, this);
+  progressDialog.setWindowModality(Qt::WindowModal);
+  progressDialog.setMinimumDuration(0);
+  connect(&progressDialog, &QProgressDialog::canceled, &extraction, &QProcess::kill);
+  QEventLoop loop;
+  connect(&extraction, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), &loop, &QEventLoop::quit);
+  connect(&extraction, &QProcess::errorOccurred, &loop, [&loop](QProcess::ProcessError error) {
+    if (error == QProcess::FailedToStart)
+      loop.quit();
+  });
+  setBusy(true);
+  extraction.start(engine, arguments);
+  extraction.closeWriteChannel();
+  progressDialog.show();
+  loop.exec();
+  setBusy(false);
+  if (progressDialog.wasCanceled())
+    return QStringList();
+  if (extraction.exitStatus() != QProcess::NormalExit || extraction.exitCode() != 0 || extraction.error() == QProcess::FailedToStart)
+  {
+    QMessageBox::warning(this, tr("Extraction failed"), QString::fromUtf8(extraction.readAllStandardError()).trimmed() + QLatin1Char('\n') + extraction.errorString());
+    return QStringList();
+  }
+  QStringList files;
+  const QString canonicalRoot = QFileInfo(directory->path()).canonicalFilePath() + QLatin1Char('/');
+  for (const QString &path : paths)
+  {
+    const QString filePath = directory->filePath(path);
+    const QFileInfo info(filePath);
+    if (!info.exists() || info.isSymLink() || !info.canonicalFilePath().startsWith(canonicalRoot))
+    {
+      QMessageBox::warning(this, tr("Extraction failed"), tr("The selected item could not be safely extracted."));
+      return QStringList();
+    }
+    if (info.isDir())
+    {
+      QDirIterator iterator(filePath, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
+      while (iterator.hasNext())
+      {
+        iterator.next();
+        if (iterator.fileInfo().isSymLink())
+        {
+          QMessageBox::warning(this, tr("Extraction failed"), tr("Folders containing symbolic links cannot be dragged out."));
+          return QStringList();
+        }
+      }
+    }
+    files.append(filePath);
+  }
+  dragDirectories.append(directory);
+  return files;
+}
+
+void MainWindow::dragSelected()
+{
+  const QStringList files = prepareDragFiles(selectedArchivePaths());
+  if (files.isEmpty())
+    return;
+  QList<QUrl> urls;
+  for (const QString &file : files)
+    urls.append(QUrl::fromLocalFile(file));
+  QMimeData *mime = new QMimeData;
+  mime->setUrls(urls);
+  QDrag *drag = new QDrag(table);
+  drag->setMimeData(mime);
+  drag->exec(Qt::CopyAction);
 }
 
 void MainWindow::addToArchive(bool folder)
