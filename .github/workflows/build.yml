@@ -244,10 +244,28 @@ jobs:
           $engine = (Resolve-Path CPP/7zip/Bundles/Alone2/x64/7zz.exe).Path
           $app = Get-ChildItem qt-ui/build -Recurse -Filter p7zip-gui.exe | Select-Object -First 1
           if (!$app) { throw 'Qt application not found' }
-          $appDir = $app.DirectoryName
+          $appDir = Join-Path $env:RUNNER_TEMP 'p7zip-gui-package'
+          New-Item -ItemType Directory -Path $appDir | Out-Null
+          Copy-Item $app.FullName (Join-Path $appDir 'p7zip-gui.exe')
           Copy-Item $engine (Join-Path $appDir '7zz.exe')
-          windeployqt --release --no-translations $app.FullName
+          windeployqt --release --no-translations --no-compiler-runtime (Join-Path $appDir 'p7zip-gui.exe')
           if ($LASTEXITCODE -ne 0) { throw 'Qt deployment failed' }
+          if (!$env:VCToolsRedistDir) { throw 'MSVC redistributable directory not found' }
+          $crt = Get-ChildItem (Join-Path $env:VCToolsRedistDir 'x64') -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          if (!$crt) { throw 'MSVC x64 runtime DLLs not found' }
+          Copy-Item (Join-Path $crt.FullName '*.dll') $appDir
+          foreach ($dll in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+            if (!(Test-Path (Join-Path $appDir $dll))) { throw "Required runtime DLL missing: $dll" }
+          }
+          foreach ($file in @('p7zip-gui.exe', '7zz.exe', 'Qt5Core.dll', 'Qt5Gui.dll', 'Qt5Widgets.dll', 'platforms/qwindows.dll')) {
+            if (!(Test-Path (Join-Path $appDir $file))) { throw "Required application file missing: $file" }
+          }
+          $unexpected = @(Get-ChildItem $appDir -Recurse -File | Where-Object {
+            $_.Extension -in @('.obj', '.pdb') -or $_.Name -match '^(vc_redist.*\.exe|Makefile|\.qmake\.stash)$'
+          })
+          if ($unexpected.Count -gt 0 -or (Test-Path (Join-Path $appDir 'tests'))) {
+            throw 'Windows package contains build or test files'
+          }
           & (Join-Path $appDir '7zz.exe') i | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'Bundled engine failed' }
           Compress-Archive -Path (Join-Path $appDir '*') -DestinationPath "7z$version-windows-x64-gui.zip"
