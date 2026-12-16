@@ -7,6 +7,7 @@ class ListingTest : public QObject
   Q_OBJECT
 private slots:
   void parsesEntries();
+  void normalizesWindowsPaths();
   void ignoresArchiveHeader();
 };
 
@@ -30,6 +31,14 @@ void ListingTest::parsesEntries()
 void ListingTest::ignoresArchiveHeader()
 {
   QVERIFY(parseArchiveListing(QStringLiteral("Path = archive.7z\n")).isEmpty());
+}
+
+void ListingTest::normalizesWindowsPaths()
+{
+  const QList<ArchiveEntry> entries = parseArchiveListing(QStringLiteral(
+      "Path = C:\\archive.7z\n----------\nPath = folder\\nested\\file.txt\nSize = 4\n"));
+  QCOMPARE(entries.size(), 1);
+  QCOMPARE(entries.first().path, QStringLiteral("folder/nested/file.txt"));
 }
 
 QTEST_APPLESS_MAIN(ListingTest)

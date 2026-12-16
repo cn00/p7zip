@@ -3,6 +3,7 @@
 #include <QProcess>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <QTimer>
 
 #define private public
 #define main p7zipApplicationMain
@@ -108,6 +109,74 @@ void GuiTest::archiveWorkflow()
   QTRY_VERIFY_WITH_TIMEOUT(window.operation == MainWindow::None, 30000);
   QVERIFY(extracted.open(QIODevice::ReadOnly));
   QCOMPARE(extracted.readAll(), QByteArray("keep"));
+
+  QFile added(base.filePath(QStringLiteral("added.txt")));
+  QVERIFY(added.open(QIODevice::WriteOnly));
+  QCOMPARE(added.write("first"), qint64(5));
+  added.close();
+  QTimer::singleShot(0, [&] {
+    QMessageBox *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+    QVERIFY(dialog);
+    for (QAbstractButton *button : dialog->buttons())
+      if (button->text() == QStringLiteral("Skip"))
+        button->click();
+  });
+  window.addPaths(QStringList() << base.filePath(QStringLiteral("input")) << added.fileName());
+  QTRY_VERIFY_WITH_TIMEOUT(window.operation == MainWindow::None && window.table->rowCount() == 2, 30000);
+  QVERIFY(window.folders.contains(QStringLiteral("input/nested")));
+  QVERIFY(window.archiveEntries.size() > 1);
+
+  QVERIFY(added.open(QIODevice::WriteOnly | QIODevice::Truncate));
+  QCOMPARE(added.write("second"), qint64(6));
+  QVERIFY(added.setFileTime(QDateTime::currentDateTime().addSecs(60), QFileDevice::FileModificationTime));
+  added.close();
+  QTimer::singleShot(0, [&] {
+    QMessageBox *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+    QVERIFY(dialog);
+    for (QAbstractButton *button : dialog->buttons())
+      if (button->text() == QStringLiteral("Cancel"))
+        button->click();
+  });
+  window.addPaths(QStringList() << added.fileName());
+  QCOMPARE(window.operation, MainWindow::None);
+  QProcess contents;
+  contents.start(engine, QStringList() << QStringLiteral("x") << QStringLiteral("-so") << QStringLiteral("--") << archive << QStringLiteral("added.txt"));
+  QVERIFY(contents.waitForFinished(30000));
+  QCOMPARE(contents.exitCode(), 0);
+  QCOMPARE(contents.readAllStandardOutput(), QByteArray("first"));
+  QTimer::singleShot(0, [&] {
+    QMessageBox *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+    QVERIFY(dialog);
+    for (QAbstractButton *button : dialog->buttons())
+      if (button->text() == QStringLiteral("Overwrite"))
+        button->click();
+  });
+  window.addPaths(QStringList() << added.fileName());
+  QTRY_VERIFY_WITH_TIMEOUT(window.operation == MainWindow::None, 30000);
+  contents.start(engine, QStringList() << QStringLiteral("x") << QStringLiteral("-so") << QStringLiteral("--") << archive << QStringLiteral("added.txt"));
+  QVERIFY(contents.waitForFinished(30000));
+  QCOMPARE(contents.exitCode(), 0);
+  QCOMPARE(contents.readAllStandardOutput(), QByteArray("second"));
+
+  window.table->setCurrentCell(1, 0);
+  QTimer::singleShot(0, [&] {
+    QMessageBox *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+    QVERIFY(dialog);
+    dialog->button(QMessageBox::Yes)->click();
+  });
+  window.deleteSelected();
+  QTRY_VERIFY_WITH_TIMEOUT(window.operation == MainWindow::None && window.table->rowCount() == 1, 30000);
+  for (const ArchiveEntry &entry : window.archiveEntries)
+    QVERIFY(entry.path != QStringLiteral("added.txt"));
+  QVERIFY(window.folders.contains(QStringLiteral("input/nested")));
+  window.tree->setCurrentItem(window.folders.value(QStringLiteral("input")));
+  QTimer::singleShot(0, [&] {
+    QMessageBox *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+    QVERIFY(dialog);
+    dialog->button(QMessageBox::Yes)->click();
+  });
+  window.deleteSelected();
+  QTRY_VERIFY_WITH_TIMEOUT(window.operation == MainWindow::None && window.archiveEntries.isEmpty(), 30000);
   QSettings().clear();
 }
 

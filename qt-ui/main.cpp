@@ -21,6 +21,7 @@
 #include <QMessageBox>
 #include <QProcess>
 #include <QProgressBar>
+#include <QPushButton>
 #include <QSettings>
 #include <QSharedPointer>
 #include <QShortcut>
@@ -46,9 +47,12 @@ protected:
   bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
-  enum Operation { None, Listing, Creating, Extracting, Previewing };
+  enum Operation { None, Listing, Creating, Extracting, Previewing, Adding, Deleting };
   void openArchive();
   void createArchive(bool folder);
+  void addToArchive(bool folder);
+  void addPaths(const QStringList &paths);
+  void deleteSelected();
   void extractArchive();
   void previewSelected();
   virtual void showPreview();
@@ -67,6 +71,8 @@ private:
   QAction *openAction;
   QAction *createAction;
   QAction *extractAction;
+  QAction *addAction;
+  QAction *deleteAction;
   QAction *engineAction;
   QAction *cancelAction;
   QProcess process;
@@ -105,6 +111,12 @@ MainWindow::MainWindow()
   QAction *createFolderAction = createMenu->addAction(tr("From folder..."));
   createAction->setMenu(createMenu);
   extractAction = toolbar->addAction(style()->standardIcon(QStyle::SP_DialogSaveButton), tr("Extract"));
+  addAction = toolbar->addAction(style()->standardIcon(QStyle::SP_FileDialogNewFolder), tr("Add"));
+  QMenu *addMenu = new QMenu(this);
+  QAction *addFilesAction = addMenu->addAction(tr("Files..."));
+  QAction *addFolderAction = addMenu->addAction(tr("Folder..."));
+  addAction->setMenu(addMenu);
+  deleteAction = toolbar->addAction(style()->standardIcon(QStyle::SP_TrashIcon), tr("Delete"));
   toolbar->addSeparator();
   cancelAction = toolbar->addAction(style()->standardIcon(QStyle::SP_DialogCancelButton), tr("Cancel"));
   cancelAction->setVisible(false);
@@ -124,6 +136,7 @@ MainWindow::MainWindow()
   table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
   table->verticalHeader()->hide();
   table->setSelectionBehavior(QAbstractItemView::SelectRows);
+  table->setSelectionMode(QAbstractItemView::ExtendedSelection);
   table->setEditTriggers(QAbstractItemView::NoEditTriggers);
   table->setAlternatingRowColors(true);
   table->installEventFilter(this);
@@ -140,15 +153,22 @@ MainWindow::MainWindow()
   statusBar()->addPermanentWidget(progress);
   statusBar()->showMessage(tr("Ready"));
   extractAction->setEnabled(false);
+  addAction->setEnabled(false);
+  deleteAction->setEnabled(false);
 
   connect(openAction, &QAction::triggered, this, [this] { openArchive(); });
   connect(createFilesAction, &QAction::triggered, this, [this] { createArchive(false); });
   connect(createFolderAction, &QAction::triggered, this, [this] { createArchive(true); });
   connect(extractAction, &QAction::triggered, this, [this] { extractArchive(); });
+  connect(addFilesAction, &QAction::triggered, this, [this] { addToArchive(false); });
+  connect(addFolderAction, &QAction::triggered, this, [this] { addToArchive(true); });
+  connect(deleteAction, &QAction::triggered, this, [this] { deleteSelected(); });
   connect(engineAction, &QAction::triggered, this, [this] { chooseEngine(); });
   connect(cancelAction, &QAction::triggered, this, [this] { cancelled = true; process.kill(); });
   connect(tree, &QTreeWidget::currentItemChanged, this,
-      [this](QTreeWidgetItem *item) { showFolder(item); });
+      [this](QTreeWidgetItem *item) { showFolder(item); setBusy(operation != None); });
+    connect(table, &QTableWidget::itemSelectionChanged, this,
+      [this] { setBusy(operation != None); });
   connect(table, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
     QTableWidgetItem *item = table->item(row, 0);
     if (item && item->data(Qt::UserRole).isValid() && folders.contains(item->data(Qt::UserRole).toString()))
@@ -188,7 +208,12 @@ QString MainWindow::enginePath()
   path = qEnvironmentVariable("P7ZIP_7ZZ");
   if (!path.isEmpty() && QFileInfo(path).isExecutable())
     return path;
-  path = QCoreApplication::applicationDirPath() + QStringLiteral("/7zz");
+  path = QCoreApplication::applicationDirPath() +
+#ifdef Q_OS_WIN
+      QStringLiteral("/7zz.exe");
+#else
+      QStringLiteral("/7zz");
+#endif
   if (QFileInfo(path).isExecutable())
     return path;
   path = QStandardPaths::findExecutable(QStringLiteral("7zz"));
@@ -284,6 +309,98 @@ void MainWindow::extractArchive()
   start(Extracting, QStringList() << QStringLiteral("x") << QStringLiteral("-bd")
       << QStringLiteral("-sccUTF-8") << QStringLiteral("-aos")
       << (QStringLiteral("-o") + directory) << QStringLiteral("--") << archivePath);
+}
+
+void MainWindow::addToArchive(bool folder)
+{
+  if (operation != None || archivePath.isEmpty())
+    return;
+  if (folder)
+  {
+    const QString path = QFileDialog::getExistingDirectory(this, tr("Add folder to archive"));
+    if (!path.isEmpty())
+      addPaths(QStringList() << path);
+  }
+  else
+    addPaths(QFileDialog::getOpenFileNames(this, tr("Add files to archive")));
+}
+
+void MainWindow::addPaths(const QStringList &paths)
+{
+  if (paths.isEmpty() || operation != None || archivePath.isEmpty())
+    return;
+  const QString workingDirectory = QFileInfo(paths.first()).absolutePath();
+  QStringList arguments = QStringList() << QStringLiteral("a") << QStringLiteral("-bd")
+      << QStringLiteral("-sccUTF-8") << QStringLiteral("--") << archivePath;
+  for (const QString &path : paths)
+  {
+    const QFileInfo file(path);
+    if (!file.exists() || file.absolutePath() != workingDirectory || file.absoluteFilePath() == QFileInfo(archivePath).absoluteFilePath() ||
+      (file.isDir() && !QDir(file.absoluteFilePath()).relativeFilePath(archivePath).startsWith(QLatin1String("../"))))
+    {
+      QMessageBox::warning(this, tr("Cannot add files"), tr("Choose existing files from one folder, separate from the archive."));
+      return;
+    }
+    const QString name = file.fileName();
+    bool conflict = false;
+    for (const ArchiveEntry &entry : archiveEntries)
+      if (entry.path.compare(name, Qt::CaseInsensitive) == 0 ||
+          entry.path.startsWith(name + QLatin1Char('/'), Qt::CaseInsensitive))
+      {
+        conflict = true;
+        break;
+      }
+    if (conflict)
+    {
+      QMessageBox dialog(QMessageBox::Question, tr("Already in archive"),
+          tr("%1 already exists in the archive. What should happen?").arg(name), QMessageBox::NoButton, this);
+      QPushButton *overwrite = dialog.addButton(tr("Overwrite"), QMessageBox::AcceptRole);
+      QPushButton *skip = dialog.addButton(tr("Skip"), QMessageBox::ActionRole);
+      dialog.addButton(tr("Cancel"), QMessageBox::RejectRole);
+      dialog.setDefaultButton(skip);
+      dialog.exec();
+      if (dialog.clickedButton() == skip)
+        continue;
+      if (dialog.clickedButton() != overwrite)
+        return;
+    }
+    arguments.append(name);
+  }
+  if (arguments.size() == 5)
+    return;
+  start(Adding, arguments, workingDirectory);
+}
+
+void MainWindow::deleteSelected()
+{
+  if (operation != None || archivePath.isEmpty())
+    return;
+  QStringList paths;
+  const QModelIndexList rows = table->selectionModel()->selectedRows();
+  for (const QModelIndex &row : rows)
+  {
+    QTableWidgetItem *item = table->item(row.row(), 0);
+    if (item)
+    {
+      const QVariant filePath = item->data(Qt::UserRole + 1);
+      const QString path = filePath.isValid() ? filePath.toString() : item->data(Qt::UserRole).toString();
+      if (!path.isEmpty() && !paths.contains(path))
+        paths.append(path);
+    }
+  }
+  if (paths.isEmpty() && tree->currentItem())
+  {
+    const QString folder = tree->currentItem()->data(0, Qt::UserRole).toString();
+    if (!folder.isEmpty())
+      paths.append(folder);
+  }
+  if (paths.isEmpty() || QMessageBox::question(this, tr("Delete from archive"),
+      tr("Delete %1 selected item(s) from the archive? This cannot be undone.").arg(paths.size())) != QMessageBox::Yes)
+    return;
+  QStringList arguments = QStringList() << QStringLiteral("d") << QStringLiteral("-bd")
+      << QStringLiteral("-sccUTF-8") << QStringLiteral("-spd") << QStringLiteral("--") << archivePath;
+  arguments.append(paths);
+  start(Deleting, arguments);
 }
 
 void MainWindow::previewSelected()
@@ -427,11 +544,13 @@ void MainWindow::start(Operation nextOperation, const QStringList &arguments, co
   output.clear();
   errors.clear();
   cancelled = false;
-    previewWriteFailed = false;
+  previewWriteFailed = false;
   setBusy(true);
   statusBar()->showMessage(nextOperation == Listing ? tr("Opening archive...") :
       nextOperation == Creating ? tr("Creating archive...") :
-      nextOperation == Previewing ? tr("Loading preview...") : tr("Extracting archive..."));
+      nextOperation == Previewing ? tr("Loading preview...") :
+      nextOperation == Adding ? tr("Adding files...") :
+      nextOperation == Deleting ? tr("Deleting items...") : tr("Extracting archive..."));
   process.setWorkingDirectory(workingDirectory);
   process.start(engine, arguments);
   process.closeWriteChannel();
@@ -483,8 +602,10 @@ void MainWindow::finish(int exitCode, QProcess::ExitStatus exitStatus)
     extractAction->setEnabled(true);
     statusBar()->showMessage(tr("%1 items").arg(archiveEntries.size()));
   }
-  else if (completed == Creating)
+  else if (completed == Creating || completed == Adding || completed == Deleting)
   {
+    if (completed != Creating)
+      pendingArchive = archivePath;
     start(Listing, QStringList() << QStringLiteral("l") << QStringLiteral("-slt")
         << QStringLiteral("-sccUTF-8") << QStringLiteral("--") << pendingArchive);
   }
@@ -503,6 +624,10 @@ void MainWindow::setBusy(bool busy)
   openAction->setEnabled(!busy);
   createAction->setEnabled(!busy);
   extractAction->setEnabled(!busy && !archivePath.isEmpty());
+  addAction->setEnabled(!busy && !archivePath.isEmpty());
+  deleteAction->setEnabled(!busy && !archivePath.isEmpty() &&
+      (!table->selectionModel()->selectedRows().isEmpty() ||
+       (tree->currentItem() && !tree->currentItem()->data(0, Qt::UserRole).toString().isEmpty())));
   engineAction->setEnabled(!busy);
   cancelAction->setVisible(busy);
   progress->setVisible(busy);

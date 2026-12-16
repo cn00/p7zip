@@ -32,7 +32,7 @@ QList<ArchiveEntry> parseArchiveListing(const QString &output)
     const QString key = line.left(separator);
     const QString value = line.mid(separator + 3);
     if (key == QLatin1String("Path"))
-      entry.path = value;
+      entry.path = QString(value).replace(QLatin1Char('\\'), QLatin1Char('/'));
     else if (key == QLatin1String("Folder"))
       entry.directory = (value == QLatin1String("+"));
     else if (key == QLatin1String("Attributes") && value.startsWith(QLatin1Char('D')))

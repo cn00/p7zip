@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - '**'
+      - "**"
   workflow_call:
 
 concurrency:
@@ -175,3 +175,94 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 9
+
+  windows:
+    name: Build windows x64
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Get 7-Zip version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path C/7zVersion.h -Pattern '#define MY_VERSION_NUMBERS\s+"([^"]+)"').Matches[0].Groups[1].Value.Replace('.', '')
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build 7zz
+        shell: cmd
+        working-directory: CPP/7zip/Bundles/Alone2
+        run: nmake /f makefile PLATFORM=x64
+
+      - name: Test 7zz
+        shell: pwsh
+        run: "& CPP/7zip/Bundles/Alone2/x64/7zz.exe i | Out-Null"
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "5.15.2"
+          arch: win64_msvc2019_64
+          cache: true
+
+      - name: Build and test Qt app
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force qt-ui/build, qt-ui/build/tests/list, qt-ui/build/tests/gui | Out-Null
+          Push-Location qt-ui/build
+          qmake ../p7zip-gui.pro 'CONFIG+=release' 'CONFIG-=debug_and_release'
+          nmake
+          Pop-Location
+          foreach ($project in @('list', 'gui')) {
+            Push-Location "qt-ui/build/tests/$project"
+            $projectFile = if ($project -eq 'list') { '../../../tests/tests.pro' } else { '../../../tests/gui-tests.pro' }
+            qmake $projectFile 'CONFIG+=release' 'CONFIG-=debug_and_release'
+            nmake
+            Pop-Location
+          }
+          $env:P7ZIP_TEST_ENGINE = (Resolve-Path CPP/7zip/Bundles/Alone2/x64/7zz.exe).Path
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $listTest = Get-ChildItem qt-ui/build/tests/list -Recurse -Filter tests.exe | Select-Object -First 1
+          $guiTest = Get-ChildItem qt-ui/build/tests/gui -Recurse -Filter gui-tests.exe | Select-Object -First 1
+          if (!$listTest -or !$guiTest) { throw 'Qt test executables not found' }
+          & $listTest.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Listing tests failed' }
+          & $guiTest.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'GUI tests failed' }
+
+      - name: Package Windows binaries
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $engine = (Resolve-Path CPP/7zip/Bundles/Alone2/x64/7zz.exe).Path
+          $app = Get-ChildItem qt-ui/build -Recurse -Filter p7zip-gui.exe | Select-Object -First 1
+          if (!$app) { throw 'Qt application not found' }
+          $appDir = $app.DirectoryName
+          Copy-Item $engine (Join-Path $appDir '7zz.exe')
+          windeployqt --release --no-translations $app.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Qt deployment failed' }
+          & (Join-Path $appDir '7zz.exe') i | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Bundled engine failed' }
+          Compress-Archive -Path (Join-Path $appDir '*') -DestinationPath "7z$version-windows-x64-gui.zip"
+          Compress-Archive -Path $engine -DestinationPath "7z$version-windows-x64.zip"
+
+      - name: Upload Windows GUI
+        uses: actions/upload-artifact@v6
+        with:
+          name: 7z${{ steps.version.outputs.version }}-windows-x64-gui
+          path: 7z${{ steps.version.outputs.version }}-windows-x64-gui.zip
+          if-no-files-found: error
+
+      - name: Upload Windows CLI
+        uses: actions/upload-artifact@v6
+        with:
+          name: 7z${{ steps.version.outputs.version }}-windows-x64
+          path: 7z${{ steps.version.outputs.version }}-windows-x64.zip
+          if-no-files-found: error

@@ -1,6 +1,6 @@
 # p7zip Qt interface
 
-This is a separate Qt Widgets interface for macOS and Linux. It uses the
+This is a separate Qt Widgets interface for macOS, Linux and Windows. It uses the
 project's `7zz` executable for archive operations; it does not depend on the
 Windows interface. Qt 5.15 and a C++11 compiler are required.
 
@@ -20,6 +20,8 @@ make -C qt-ui -j4 7zz
 
 On macOS, run `open qt-ui/build/p7zip-gui.app`; on Linux, run
 `./qt-ui/build/p7zip-gui`.
+On Windows, the CI GUI ZIP contains `p7zip-gui.exe`, `7zz.exe`, and the Qt 5 runtime;
+extract the ZIP and run `p7zip-gui.exe`.
 The Linux CI GUI archive contains `p7zip-gui` and `7zz` in the same directory;
 run `./p7zip-gui` after extraction. It requires the system Qt 5 Widgets runtime
 and a Qt platform plugin; the Qt libraries are not bundled.
@@ -36,6 +38,10 @@ explicitly. Available formats depend on the selected engine and its codecs.
 - Previewed files are extracted to temporary storage. On macOS, they remain
   there until the Quick Look process exits.
 - Create archives from files in one folder or from an entire folder.
+- Add files or a folder to the archive root. Existing names prompt for Overwrite,
+  Skip or Cancel; files chosen together must be in the same source folder.
+- Select files or folders in the list (or a folder in the tree) to delete them
+  from the archive after confirmation. Folder deletion includes its children.
 - Extraction preserves paths and skips existing files. Cancelling an operation
   may leave a partially written archive or extracted files.
 - Password prompts and encrypted archives are not supported by this interface.
