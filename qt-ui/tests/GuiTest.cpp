@@ -53,6 +53,7 @@ class GuiTest : public QObject
 private slots:
   void selectionOnDrag();
   void openArguments();
+  void dropWorkflow();
   void archiveWorkflow();
 };
 
@@ -116,6 +117,135 @@ void GuiTest::selectionOnDrag()
   QCOMPARE(draggedRows.size(), 1);
   QCOMPARE(draggedRows.first().row(), 2);
   QCOMPARE(selectionDuringDrag, 1);
+}
+
+void GuiTest::dropWorkflow()
+{
+  QString engine = qEnvironmentVariable("P7ZIP_TEST_ENGINE");
+  if (engine.isEmpty())
+    engine = QStandardPaths::findExecutable(QStringLiteral("7zz"));
+  if (engine.isEmpty())
+    engine = QStandardPaths::findExecutable(QStringLiteral("7z"));
+  if (engine.isEmpty())
+    QSKIP("No 7zz or 7z executable available");
+
+  QTemporaryDir temporary;
+  QVERIFY(temporary.isValid());
+  QDir base(temporary.path());
+  QVERIFY(base.mkpath(QStringLiteral("source/nested")));
+  QVERIFY(base.mkpath(QStringLiteral("first")));
+  QVERIFY(base.mkpath(QStringLiteral("second")));
+  QFile existing(base.filePath(QStringLiteral("source/nested/existing.txt")));
+  QVERIFY(existing.open(QIODevice::WriteOnly));
+  QCOMPARE(existing.write("existing"), qint64(8));
+  existing.close();
+  QFile first(base.filePath(QStringLiteral("first/one.txt")));
+  QVERIFY(first.open(QIODevice::WriteOnly));
+  QCOMPARE(first.write("one"), qint64(3));
+  first.close();
+  QFile second(base.filePath(QStringLiteral("second/two.txt")));
+  QVERIFY(second.open(QIODevice::WriteOnly));
+  QCOMPARE(second.write("two"), qint64(3));
+  second.close();
+  const QString archive = base.filePath(QStringLiteral("archive.7z"));
+  QProcess create;
+  create.setWorkingDirectory(base.filePath(QStringLiteral("source")));
+  create.start(engine, QStringList() << QStringLiteral("a") << QStringLiteral("--") << archive << QStringLiteral("nested"));
+  QVERIFY(create.waitForFinished(30000));
+  QCOMPARE(create.exitCode(), 0);
+
+  QCoreApplication::setOrganizationName(QStringLiteral("p7zip-test"));
+  QCoreApplication::setApplicationName(QStringLiteral("p7zip-gui-test"));
+  QSettings().setValue(QStringLiteral("engine"), engine);
+  PreviewTestWindow window;
+  window.show();
+  QMimeData unsupportedMime;
+  unsupportedMime.setUrls(QList<QUrl>() << QUrl::fromLocalFile(first.fileName()));
+  QVERIFY(!window.acceptsDrop(&unsupportedMime, nullptr));
+  QMimeData archiveMime;
+  archiveMime.setUrls(QList<QUrl>() << QUrl::fromLocalFile(archive));
+  QDragEnterEvent moveOnly(QPoint(10, 10), Qt::MoveAction, &archiveMime, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(&window, &moveOnly);
+  QVERIFY(!moveOnly.isAccepted());
+  QDragEnterEvent enterArchive(QPoint(10, 10), Qt::CopyAction, &archiveMime, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(&window, &enterArchive);
+  QVERIFY(enterArchive.isAccepted());
+  QDropEvent openDrop(QPointF(10, 10), Qt::CopyAction, &archiveMime, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(&window, &openDrop);
+  QVERIFY(openDrop.isAccepted());
+  QTRY_COMPARE_WITH_TIMEOUT(window.archivePath, archive, 30000);
+  QTRY_COMPARE_WITH_TIMEOUT(window.operation, MainWindow::None, 30000);
+  QVERIFY(window.folders.contains(QStringLiteral("nested")));
+  window.tree->setCurrentItem(window.folders.value(QStringLiteral("nested")));
+
+  QMimeData filesMime;
+  filesMime.setUrls(QList<QUrl>() << QUrl::fromLocalFile(first.fileName()) << QUrl::fromLocalFile(second.fileName()));
+  QDragEnterEvent enterFiles(QPoint(10, 10), Qt::CopyAction | Qt::MoveAction, &filesMime, Qt::LeftButton, Qt::NoModifier);
+  enterFiles.setDropAction(Qt::MoveAction);
+  QCoreApplication::sendEvent(window.table->viewport(), &enterFiles);
+  QVERIFY(enterFiles.isAccepted());
+  QCOMPARE(enterFiles.dropAction(), Qt::CopyAction);
+  QDropEvent addDrop(QPointF(10, 10), Qt::CopyAction | Qt::MoveAction, &filesMime, Qt::LeftButton, Qt::NoModifier);
+  addDrop.setDropAction(Qt::MoveAction);
+  QCoreApplication::sendEvent(window.table->viewport(), &addDrop);
+  QVERIFY(addDrop.isAccepted());
+  QCOMPARE(addDrop.dropAction(), Qt::CopyAction);
+  QTRY_COMPARE_WITH_TIMEOUT(window.operation, MainWindow::None, 30000);
+  QCOMPARE(window.tree->currentItem()->data(0, Qt::UserRole).toString(), QStringLiteral("nested"));
+  QCOMPARE(window.table->rowCount(), 3);
+  QVERIFY(window.pendingDropDirectory.isNull());
+  QProcess contents;
+  contents.start(engine, QStringList() << QStringLiteral("x") << QStringLiteral("-so") << QStringLiteral("-spd")
+      << QStringLiteral("--") << archive << QStringLiteral("nested/one.txt"));
+  QVERIFY(contents.waitForFinished(30000));
+  QCOMPARE(contents.exitCode(), 0);
+  QCOMPARE(contents.readAllStandardOutput(), QByteArray("one"));
+  QVERIFY(QFileInfo::exists(first.fileName()));
+  QVERIFY(QFileInfo::exists(second.fileName()));
+
+  QVERIFY(first.open(QIODevice::WriteOnly | QIODevice::Truncate));
+  QCOMPARE(first.write("updated"), qint64(7));
+  first.close();
+  QTimer::singleShot(0, [&] {
+    QMessageBox *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+    QVERIFY(dialog);
+    for (QAbstractButton *button : dialog->buttons())
+      if (button->text() == QStringLiteral("Skip"))
+        button->click();
+  });
+  window.addDroppedFiles(QStringList() << first.fileName());
+  QCOMPARE(window.operation, MainWindow::None);
+  QVERIFY(window.pendingDropDirectory.isNull());
+  contents.start(engine, QStringList() << QStringLiteral("x") << QStringLiteral("-so") << QStringLiteral("-spd")
+      << QStringLiteral("--") << archive << QStringLiteral("nested/one.txt"));
+  QVERIFY(contents.waitForFinished(30000));
+  QCOMPARE(contents.readAllStandardOutput(), QByteArray("one"));
+  QTimer::singleShot(0, [&] {
+    QMessageBox *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+    QVERIFY(dialog);
+    for (QAbstractButton *button : dialog->buttons())
+      if (button->text() == QStringLiteral("Cancel"))
+        button->click();
+  });
+  window.addDroppedFiles(QStringList() << first.fileName());
+  QCOMPARE(window.operation, MainWindow::None);
+  QVERIFY(window.pendingDropDirectory.isNull());
+  QTimer::singleShot(0, [&] {
+    QMessageBox *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+    QVERIFY(dialog);
+    for (QAbstractButton *button : dialog->buttons())
+      if (button->text() == QStringLiteral("Overwrite"))
+        button->click();
+  });
+  window.addDroppedFiles(QStringList() << first.fileName());
+  QTRY_COMPARE_WITH_TIMEOUT(window.operation, MainWindow::None, 30000);
+  QVERIFY(window.pendingDropDirectory.isNull());
+  contents.start(engine, QStringList() << QStringLiteral("x") << QStringLiteral("-so") << QStringLiteral("-spd")
+      << QStringLiteral("--") << archive << QStringLiteral("nested/one.txt"));
+  QVERIFY(contents.waitForFinished(30000));
+  QCOMPARE(contents.exitCode(), 0);
+  QCOMPARE(contents.readAllStandardOutput(), QByteArray("updated"));
+  QSettings().clear();
 }
 
 void GuiTest::archiveWorkflow()

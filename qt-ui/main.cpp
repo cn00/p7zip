@@ -8,6 +8,9 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QDrag>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileDialog>
@@ -82,6 +85,9 @@ public:
 protected:
   void closeEvent(QCloseEvent *event) override;
   bool eventFilter(QObject *watched, QEvent *event) override;
+  void dragEnterEvent(QDragEnterEvent *event) override;
+  void dragMoveEvent(QDragMoveEvent *event) override;
+  void dropEvent(QDropEvent *event) override;
 
 private:
   enum Operation { None, Listing, Creating, Extracting, Previewing, Adding, Deleting };
@@ -89,6 +95,9 @@ private:
   void createArchive(bool folder);
   void addToArchive(bool folder);
   void addPaths(const QStringList &paths);
+  void addDroppedFiles(const QStringList &paths);
+  bool acceptsDrop(const QMimeData *mime, QObject *source) const;
+  void handleDrop(const QMimeData *mime);
   void deleteSelected();
   void extractArchive();
   void dragSelected();
@@ -122,8 +131,10 @@ private:
   QString pendingArchive;
   QString pendingOpenRequest;
   QString pendingOutput;
+  QString pendingDropFolder;
   QString previewPath;
   QSharedPointer<QTemporaryDir> previewDirectory;
+  QSharedPointer<QTemporaryDir> pendingDropDirectory;
   QList<QSharedPointer<QTemporaryDir> > dragDirectories;
   QFile previewFile;
   QByteArray output;
@@ -144,7 +155,7 @@ MainWindow::MainWindow()
 {
   setWindowTitle(tr("p7zip"));
   resize(1000, 620);
-  setAcceptDrops(false);
+  setAcceptDrops(true);
 
   QToolBar *toolbar = addToolBar(tr("Archive"));
   toolbar->setMovable(false);
@@ -173,6 +184,8 @@ MainWindow::MainWindow()
   tree = new QTreeWidget;
   tree->setHeaderLabel(tr("Folders"));
   tree->setMinimumWidth(150);
+  tree->viewport()->setAcceptDrops(true);
+  tree->viewport()->installEventFilter(this);
   ArchiveTable *archiveTable = new ArchiveTable;
   table = archiveTable;
   archiveTable->setDragEnabled(true);
@@ -188,6 +201,8 @@ MainWindow::MainWindow()
   table->setEditTriggers(QAbstractItemView::NoEditTriggers);
   table->setAlternatingRowColors(true);
   table->installEventFilter(this);
+  table->viewport()->setAcceptDrops(true);
+  table->viewport()->installEventFilter(this);
   splitter->addWidget(tree);
   splitter->addWidget(table);
   splitter->setStretchFactor(1, 1);
@@ -559,6 +574,127 @@ void MainWindow::addPaths(const QStringList &paths)
   start(Adding, arguments, workingDirectory);
 }
 
+bool MainWindow::acceptsDrop(const QMimeData *mime, QObject *source) const
+{
+  if (operation != None || preparingDrag || dragging || !mime || !mime->hasUrls())
+    return false;
+  if (source && (source == table || source == tree ||
+      (qobject_cast<QWidget *>(source) && isAncestorOf(qobject_cast<QWidget *>(source)))))
+    return false;
+  const QList<QUrl> urls = mime->urls();
+  if (urls.isEmpty())
+    return false;
+  for (const QUrl &url : urls)
+    if (!url.isLocalFile())
+      return false;
+  if (archivePath.isEmpty())
+  {
+    const QStringList extensions = QStringList() << QStringLiteral("7z") << QStringLiteral("zip")
+        << QStringLiteral("rar") << QStringLiteral("tar") << QStringLiteral("gz") << QStringLiteral("tgz")
+        << QStringLiteral("bz2") << QStringLiteral("tbz2") << QStringLiteral("xz") << QStringLiteral("txz")
+        << QStringLiteral("zst") << QStringLiteral("tzst") << QStringLiteral("jar") << QStringLiteral("iso")
+        << QStringLiteral("cab") << QStringLiteral("wim") << QStringLiteral("arj") << QStringLiteral("lzma")
+        << QStringLiteral("lz") << QStringLiteral("z");
+    return urls.size() == 1 && QFileInfo(urls.first().toLocalFile()).isFile() &&
+        extensions.contains(QFileInfo(urls.first().toLocalFile()).suffix().toLower());
+  }
+  return true;
+}
+
+void MainWindow::handleDrop(const QMimeData *mime)
+{
+  QStringList paths;
+  for (const QUrl &url : mime->urls())
+    paths.append(url.toLocalFile());
+  if (archivePath.isEmpty())
+    openArchivePath(paths.first());
+  else
+    addDroppedFiles(paths);
+}
+
+void MainWindow::addDroppedFiles(const QStringList &paths)
+{
+  if (paths.isEmpty() || archivePath.isEmpty() || operation != None || !tree->currentItem())
+    return;
+  const QString target = tree->currentItem()->data(0, Qt::UserRole).toString();
+  const QStringList parts = target.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+  if (QDir::isAbsolutePath(target) || parts.contains(QStringLiteral("..")) || parts.contains(QStringLiteral(".")))
+  {
+    QMessageBox::warning(this, tr("Cannot add files"), tr("The selected archive folder has an unsafe path."));
+    return;
+  }
+  QSharedPointer<QTemporaryDir> directory(new QTemporaryDir);
+  if (!directory->isValid() || !QDir(directory->path()).mkpath(target.isEmpty() ? QStringLiteral(".") : target))
+  {
+    QMessageBox::warning(this, tr("Cannot add files"), tr("Could not create a temporary folder."));
+    return;
+  }
+  QStringList arguments = QStringList() << QStringLiteral("a") << QStringLiteral("-bd")
+      << QStringLiteral("-spd") << QStringLiteral("-sccUTF-8") << QStringLiteral("--") << archivePath;
+  QStringList names;
+  for (const QString &path : paths)
+  {
+    const QFileInfo file(path);
+    if (!file.isFile() || file.canonicalFilePath() == QFileInfo(archivePath).canonicalFilePath())
+    {
+      QMessageBox::warning(this, tr("Cannot add files"), tr("Drop regular files other than the archive itself."));
+      return;
+    }
+    const QString name = file.fileName();
+    if (names.contains(name, Qt::CaseInsensitive))
+    {
+      QMessageBox::warning(this, tr("Cannot add files"), tr("Dropped files must have distinct names."));
+      return;
+    }
+    names.append(name);
+    const QString entryPath = target.isEmpty() ? name : target + QLatin1Char('/') + name;
+    bool conflict = false;
+    for (const ArchiveEntry &entry : archiveEntries)
+      if (entry.path.compare(entryPath, Qt::CaseInsensitive) == 0 ||
+          entry.path.startsWith(entryPath + QLatin1Char('/'), Qt::CaseInsensitive))
+      {
+        conflict = true;
+        break;
+      }
+    if (conflict)
+    {
+      QMessageBox dialog(QMessageBox::Question, tr("Already in archive"),
+          tr("%1 already exists in the archive. What should happen?").arg(entryPath), QMessageBox::NoButton, this);
+      QPushButton *overwrite = dialog.addButton(tr("Overwrite"), QMessageBox::AcceptRole);
+      QPushButton *skip = dialog.addButton(tr("Skip"), QMessageBox::ActionRole);
+      dialog.addButton(tr("Cancel"), QMessageBox::RejectRole);
+      dialog.setDefaultButton(skip);
+      dialog.exec();
+      if (dialog.clickedButton() == skip)
+        continue;
+      if (dialog.clickedButton() != overwrite)
+        return;
+    }
+    const QString stagedPath = QDir(directory->path()).filePath(entryPath);
+#ifdef Q_OS_WIN
+    const bool staged = QFile::copy(file.absoluteFilePath(), stagedPath);
+#else
+    const bool staged = QFile::link(file.absoluteFilePath(), stagedPath);
+#endif
+    if (!staged)
+    {
+      QMessageBox::warning(this, tr("Cannot add files"), tr("Could not prepare %1 for adding.").arg(name));
+      return;
+    }
+    arguments.append(entryPath);
+  }
+  if (arguments.size() == 6)
+    return;
+  pendingDropDirectory = directory;
+  pendingDropFolder = target;
+  start(Adding, arguments, directory->path());
+  if (operation != Adding)
+  {
+    pendingDropDirectory.clear();
+    pendingDropFolder.clear();
+  }
+}
+
 void MainWindow::deleteSelected()
 {
   if (operation != None || archivePath.isEmpty())
@@ -705,6 +841,34 @@ void MainWindow::showPreview()
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
+  if (watched == table->viewport() || watched == tree->viewport())
+  {
+    if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove)
+    {
+      QDragMoveEvent *drag = static_cast<QDragMoveEvent *>(event);
+      if ((drag->possibleActions() & Qt::CopyAction) && acceptsDrop(drag->mimeData(), drag->source()))
+      {
+        drag->setDropAction(Qt::CopyAction);
+        drag->accept();
+      }
+      else
+        drag->ignore();
+      return true;
+    }
+    if (event->type() == QEvent::Drop)
+    {
+      QDropEvent *drop = static_cast<QDropEvent *>(event);
+      if ((drop->possibleActions() & Qt::CopyAction) && acceptsDrop(drop->mimeData(), drop->source()))
+      {
+        drop->setDropAction(Qt::CopyAction);
+        drop->accept();
+        handleDrop(drop->mimeData());
+      }
+      else
+        drop->ignore();
+      return true;
+    }
+  }
   if (watched == table && event->type() == QEvent::KeyPress)
   {
     QKeyEvent *key = static_cast<QKeyEvent *>(event);
@@ -715,6 +879,34 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     }
   }
   return QMainWindow::eventFilter(watched, event);
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent *event)
+{
+  if ((event->possibleActions() & Qt::CopyAction) && acceptsDrop(event->mimeData(), event->source()))
+  {
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+  }
+}
+
+void MainWindow::dragMoveEvent(QDragMoveEvent *event)
+{
+  if ((event->possibleActions() & Qt::CopyAction) && acceptsDrop(event->mimeData(), event->source()))
+  {
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+  }
+}
+
+void MainWindow::dropEvent(QDropEvent *event)
+{
+  if ((event->possibleActions() & Qt::CopyAction) && acceptsDrop(event->mimeData(), event->source()))
+  {
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+    handleDrop(event->mimeData());
+  }
 }
 
 void MainWindow::start(Operation nextOperation, const QStringList &arguments, const QString &workingDirectory)
@@ -758,6 +950,8 @@ void MainWindow::finish(int exitCode, QProcess::ExitStatus exitStatus)
   errors += process.readAllStandardError();
   const Operation completed = operation;
   operation = None;
+  if (completed == Adding)
+    pendingDropDirectory.clear();
   setBusy(false);
   QTimer::singleShot(0, this, [this] { openPendingRequest(); });
   if (completed == Previewing && previewWriteFailed)
@@ -771,6 +965,8 @@ void MainWindow::finish(int exitCode, QProcess::ExitStatus exitStatus)
   {
     if (completed == Previewing)
       previewDirectory.clear();
+    if (completed == Adding)
+      pendingDropFolder.clear();
     statusBar()->showMessage(tr("Cancelled. Partial output may remain."));
     return;
   }
@@ -778,6 +974,8 @@ void MainWindow::finish(int exitCode, QProcess::ExitStatus exitStatus)
   {
     if (completed == Previewing)
       previewDirectory.clear();
+    if (completed == Adding || completed == Listing)
+      pendingDropFolder.clear();
     const QString detail = QString::fromUtf8(errors + '\n' + output).trimmed();
     QMessageBox::warning(this, tr("Operation failed"), detail.isEmpty() ? tr("7zz exited with code %1.").arg(exitCode) : detail.right(6000));
     statusBar()->showMessage(tr("Operation failed"));
@@ -787,6 +985,9 @@ void MainWindow::finish(int exitCode, QProcess::ExitStatus exitStatus)
   {
     archivePath = pendingArchive;
     showEntries(parseArchiveListing(QString::fromUtf8(output)));
+    if (!pendingDropFolder.isEmpty() && folders.contains(pendingDropFolder))
+      tree->setCurrentItem(folders.value(pendingDropFolder));
+    pendingDropFolder.clear();
     setWindowTitle(QDir::toNativeSeparators(archivePath) + QStringLiteral(" - p7zip"));
     extractAction->setEnabled(true);
     statusBar()->showMessage(tr("%1 items").arg(archiveEntries.size()));

@@ -37,6 +37,9 @@ explicitly. Available formats depend on the selected engine and its codecs.
 ## Usage and limitations
 
 - Open an archive and select folders in the tree to browse its contents.
+- Drop one supported archive onto an empty window to open it. With an archive
+  open, drop local files to add them to the currently selected folder. Dropping
+  folders is not supported; on Windows, files are temporarily copied while adding.
 - Select a file and press Space to preview it. On macOS, the file opens in
   Quick Look; on Linux, text and images up to 10 MiB use the built-in preview.
 - Previewed files are extracted to temporary storage. On macOS, they remain
